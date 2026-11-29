@@ -61,11 +61,11 @@ The app has a model-free development smoke mode using `Scripts/particleone/mock_
 
 ## In-app updates
 
-The updater-enabled build uses one stable app at `~/Applications/ParticleOne.app`. Signed releases appear through the top-right update icon, with manual controls in Settings and the app menu. See [update setup and publishing](UPDATES.md) for the one-time bootstrap, local release command and public hosting requirements.
+The updater-enabled build uses one stable app at `~/Applications/Particle.app`. Signed releases appear through the top-right update icon, with manual controls in Settings and the app menu. See [update setup and publishing](UPDATES.md) for the local release command and public distribution.
 
 ## Current release
 
-**Particle 0.3.0** adds Churo Chat and the working Particle Code / Churo Code tool harness. Open `~/Applications/Particle.app`, select Code, open a project and load the model. If requested, enable coding context first; six experts is recommended for tool reliability. [Guide](code/README.md) · [Validation](validation-0.3.0/README.md). The model stays internal at `~/Library/Application Support/ParticleOne/Models/churo-chat.particle`; old app-support/module identifiers remain for compatibility.
+**Particle 0.6.2** adds Inkling 2 Mini (RCO 3.5 bpw) for text Chat. Open Models to find the pinned checkpoint, with Instant and Thinking modes and native mixed-precision expert streaming. Sarvam 30B remains the default for Chat and Code. [Model library](../MODEL_LIBRARY.md)
 
 ### Earlier releases
 

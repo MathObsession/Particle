@@ -3,13 +3,21 @@ import Testing
 @testable import ParticleModelLibrary
 
 @Suite("Curated model boundary") struct CuratedCatalogTests {
-    @Test func collectionHasSarvamDefaultTenMainAndThreeFast() {
-        #expect(ModelCatalog.entries.count == 14)
-        #expect(ModelCatalog.entries.filter{!$0.fast}.count == 11)
+    @Test func collectionHasSarvamDefaultElevenMainAlternativesAndThreeFast() {
+        #expect(ModelCatalog.entries.count == 15)
+        #expect(ModelCatalog.entries.filter{!$0.fast}.count == 12)
         #expect(ModelCatalog.entries.filter(\.fast).map(\.id) == ["qwen15","deepseek-moe","minicpm"])
-        #expect(Set(ModelCatalog.entries.map(\.id)).count == 14)
+        #expect(Set(ModelCatalog.entries.map(\.id)).count == 15)
         #expect(ModelCatalog.allows(.sarvam))
         #expect(ModelCatalog.entries.first?.isDefault == true)
+    }
+    @Test func inklingAdmitsOnlyTheRequestedRepositoryAndShape() throws {
+        let repo = ModelCatalog.inklingRepository
+        let config = Data(#"{"model_type":"inkling2_loop","text_config":{"hidden_size":2304,"num_hidden_layers":24,"n_routed_experts":128}}"#.utf8)
+        #expect(ModelCatalog.entry(configuration:config,repository:repo)?.id == "inkling2-mini")
+        #expect(ModelCatalog.entry(repository:"thinkingmachines/Inkling-2-Mini") == nil)
+        #expect(ModelCatalog.entry(repository:"mlx-community/Inkling-2-Mini-MLX-RCO-3.5bpw") == nil)
+        #expect(HubRepository.validRevision(ModelCatalog.inklingRevision))
     }
     @Test func checkpointVariantsCannotSmuggleUnrelatedModels() {
         #expect(ModelCatalog.entry(repository:"mlx-community/Qwen3-30B-A3B-Thinking-2507-4bit")?.id == "qwen3-thinking")

@@ -52,6 +52,7 @@ extension ChronosModel:ParticleStreamedModel {}
         guard type == plan.modelType,await ParticleGraphFactory.contains(type) else {throw ModelLibraryError.incompatible("The graph backend is unavailable in this engine version.")}
         MLX.compile(enable:false)
         model=try await ParticleGraphFactory.create(runtime,type:type)
+        if model is InklingModel {rowLimit=min(rowLimit,16)}
         let boundedReaders=min(readWorkers,max(1,Int(min(memory/16,Int64(512*1024*1024))/maximum)))
         store=GraphExpertStore(reader:reader,slots:slots,readWorkers:boundedReaders);store.cancellation={cancellation?.isCancelled ?? false}
         let modules=Dictionary(uniqueKeysWithValues:model.namedModules())
@@ -114,7 +115,9 @@ extension ChronosModel:ParticleStreamedModel {}
         }
         return try autoreleasepool {
             defer{store.clearLeases()}
-            let output=model(MLXArray(input.map(Int32.init)).expandedDimensions(axis:0),cache:cache),last=output[0,-1]
+            let ids=MLXArray(input.map(Int32.init)).expandedDimensions(axis:0)
+            let output=(model as? InklingModel)?.logits(ids,cache:cache,lastOnly:true) ?? model(ids,cache:cache)
+            let last=output[0,-1]
             eval([last]+cache.flatMap{$0.state})
             if let error=store.failure {throw error}
             tokens+=input;currentLogits=last;return last

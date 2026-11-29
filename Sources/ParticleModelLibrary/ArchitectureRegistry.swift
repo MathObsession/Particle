@@ -183,9 +183,14 @@ public enum ArchitectureRegistry {
         let quant=(root["quantization"] ?? root["quantization_config"]) as? [String:Any] ?? [:]
         let id=repository.flatMap{repo in revision.map{ModelDescriptor.identity(repository:repo,revision:$0,artifact:"particle-graph-1")}} ?? "local:"+ModelDescriptor.identity(repository:"local",revision:sourceIdentity ?? plan.configurationSHA256,artifact:"particle-graph-1")
         let overrides=quant.compactMapValues{($0 as? [String:Any])?["bits"] as? Int}
+        let inkling = plan.modelType == "inkling2_loop"
+        if inkling {
+            guard ["<|message_model|>", "<|content_text|>", "<|content_thinking|>", "<|end_message|>"]
+                .allSatisfy(template.contains) else {return .unsupported("Inkling requires its native text chat template.")}
+        }
         var descriptor=ModelDescriptor(id:id,name:repository?.split(separator:"/").last.map(String.init) ?? "Imported MoE graph",architecture:.mlxGraph,artifact:.mlx,
             provenance:.init(repository:repository,revision:revision,license:license),quantization:.init(scheme:"Native graph",bits:quant["bits"] as? Int,groupSize:quant["group_size"] as? Int,overrides:overrides),
-            layers:plan.hiddenLayers,experts:plan.banks.values.max() ?? 2,activeExperts:plan.nativeExperts,contextLimit:plan.contextLimit,sourceBytes:sourceBytes,kvBytesPerToken:plan.kvBytesPerToken,supportsTools:false,graph:plan,supportsReasoning:template.contains("<think>") || (template.contains("<|channel|>") && template.contains("<|message|>")) || (template.contains("<|channel>thought") && template.contains("<channel|>")))
+            layers:plan.hiddenLayers,experts:plan.banks.values.max() ?? 2,activeExperts:plan.nativeExperts,contextLimit:plan.contextLimit,sourceBytes:sourceBytes,kvBytesPerToken:plan.kvBytesPerToken,supportsTools:false,graph:plan,supportsReasoning:inkling || template.contains("<think>") || (template.contains("<|channel|>") && template.contains("<|message|>")) || (template.contains("<|channel>thought") && template.contains("<channel|>")))
         descriptor.catalogID=ModelCatalog.entry(configuration:configuration,repository:repository)?.id
             try descriptor.validate();return report(descriptor)
     }

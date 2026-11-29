@@ -93,6 +93,13 @@
     "url": "https://huggingface.co/mlx-community/DeepSeek-Coder-V2-Lite-Instruct-4bit"
   },
   {
+    "name": "Inkling 2 Mini",
+    "group": "main",
+    "capability": "Chat",
+    "quantization": "RCO 3.5 bpw",
+    "url": "https://huggingface.co/hermitdave/Inkling-2-Mini-MLX-RCO-3.5bpw/tree/ed3f35e6a047ae43e16ee09657102db56938363e"
+  },
+  {
     "name": "Qwen1.5-MoE-A2.7B",
     "group": "fast",
     "capability": "Chat",

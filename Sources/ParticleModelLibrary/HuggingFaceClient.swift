@@ -83,6 +83,7 @@ public actor HuggingFaceClient {
     }
     public func model(_ repository: String, revision: String? = nil) async throws -> HubModelCard {
         try HubRepository.validate(repository)
+        let revision = revision ?? (repository.caseInsensitiveCompare(ModelCatalog.inklingRepository) == .orderedSame ? ModelCatalog.inklingRevision : nil)
         if let revision {guard HubRepository.validRevision(revision) else {throw ModelLibraryError.invalid("A pinned model revision is required.")}}
         let endpoint = "https://huggingface.co/api/models/\(repository)"+(revision.map{"/revision/"+$0} ?? "")+"?blobs=true"
         let (data, _) = try await http.get(URL(string:endpoint)!, limit: 8*1024*1024)

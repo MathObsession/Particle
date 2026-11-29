@@ -29,6 +29,6 @@ jobs:
           swift build -c release --product ParticleLibraryCLI
           swift build -c release --product ParticleMLXCLI
       - name: Run model-free focused tests
-        run: Scripts/test.sh -c release --filter 'ModelLibraryTests|ChronosCompatibilityTests|ModelCalibrationTests|ChronosTextTests|StreamedExpertTests|AgentRecoveryTests|ContextAndModeTests|AgentHarnessTests|AgentPromptRenderingTests|ParticleOneTests|MessageEditingTests|NoThinkingTests|ThinkingControlTests|WorkspacePolishTests'
+        run: Scripts/test.sh -c release --filter 'ModelLibraryTests|CuratedCatalogTests|ChronosCompatibilityTests|ModelCalibrationTests|ChronosTextTests|StreamedExpertTests|InklingTests|AgentRecoveryTests|ContextAndModeTests|AgentHarnessTests|AgentPromptRenderingTests|ParticleOneTests|MessageEditingTests|NoThinkingTests|ThinkingControlTests|WorkspacePolishTests'
       - name: Validate update publisher and host
         run: python3 Scripts/particleone/test_updates.py

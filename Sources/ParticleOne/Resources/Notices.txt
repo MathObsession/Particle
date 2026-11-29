@@ -4,4 +4,6 @@ Churo Chat and Churo Code are assistant identities and runtime configurations. T
 
 The application builds on TurboFieldfare, Swift Transformers, SwiftMath, Sparkle and other open-source dependencies under their respective licenses. Sparkle's license is bundled as Sparkle-LICENSE. PT Serif, Poppins and Space Mono are bundled under the SIL Open Font License; their notices are in Resources/Fonts.
 
+The Inkling 2 text adapter follows the MLX-VLM Inkling 2 implementation, Copyright 2026 The HuggingFace Team, under the Apache License 2.0. The separately downloaded checkpoint is hermitdave's Apache-2.0 RCO quantization of Thinking Machines Lab's Inkling 2 Mini.
+
 Public web tools use Exa's hosted MCP service and Jina Reader as a public-page fallback. Queries and URLs leave the Mac only after approval; inference and saved chats remain local. External service availability and limits are controlled by its provider.

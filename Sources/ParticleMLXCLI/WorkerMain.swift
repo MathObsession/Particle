@@ -93,8 +93,9 @@ import ParticleDesktopProtocol
             guard let config = try await configuration.tokenizerConfig else {throw ModelLibraryError.invalid("Missing tokenizer configuration.")}
             let tokenizer = try await AutoTokenizer.from(tokenizerConfig:config,tokenizerData:configuration.tokenizerData)
             let template = try String(contentsOf:folder.appendingPathComponent("chat_template.jinja"),encoding:.utf8)
+            let inkling = descriptor.graph?.modelType == "inkling2_loop" ? try InklingChat(tokenizer: tokenizer) : nil
             let supportsSystemRole:Bool
-            if descriptor.graph != nil {
+            if descriptor.graph != nil && inkling == nil {
                 supportsSystemRole=(try? tokenizer.applyChatTemplate(messages:[["role":"system","content":"System formatting probe."],["role":"user","content":"Hello."]],chatTemplate:.literal(template),addGenerationPrompt:true,truncation:false,maxLength:nil,tools:nil,additionalContext:["enable_thinking":false])) != nil
             } else {supportsSystemRole=true}
             func renderMessages(_ history:[Message])->[Message] {
@@ -104,8 +105,15 @@ import ParticleDesktopProtocol
                 if !system.isEmpty,let first=result.firstIndex(where:{($0["role"] as? String) == "user"}) {result[first]["content"]="Instructions:\n"+system+"\n\nRequest:\n"+(result[first]["content"] as? String ?? "")}
                 return result
             }
+            func renderPrompt(_ history: [Message], budget: Int, generation: Bool) throws -> [Int] {
+                if let inkling { return try inkling.prompt(history, budget: budget, generation: generation) }
+                return try tokenizer.applyChatTemplate(messages:renderMessages(history),chatTemplate:.literal(template),
+                    addGenerationPrompt:generation,truncation:false,maxLength:nil,tools:nil,
+                    additionalContext:["enable_thinking":budget != 0])
+            }
             let opening=tokenizer.convertTokenToId("<think>") ?? -1,closing=tokenizer.convertTokenToId("</think>") ?? -2
             var stopIDs=Set<Int>()
+            if let inkling { stopIDs.insert(inkling.stop) }
             let tokenizerJSON=try JSONSerialization.jsonObject(with:ArchitectureRegistry.boundedData(folder.appendingPathComponent("tokenizer_config.json"),limit:1_048_576)) as? [String:Any] ?? [:]
             if let token=tokenizerJSON["eos_token"] as? String,let id=tokenizer.convertTokenToId(token) {stopIDs.insert(id)}
             if let token=(tokenizerJSON["eos_token"] as? [String:Any])?["content"] as? String,let id=tokenizer.convertTokenToId(token) {stopIDs.insert(id)}
@@ -151,7 +159,7 @@ import ParticleDesktopProtocol
             }
             if options.validateReference {
                 guard !options.prompt.isEmpty,!options.interactive else {throw ModelLibraryError.invalid("Parity validation requires a prompt and a non-interactive worker.")}
-                let ids = try tokenizer.applyChatTemplate(messages:[["role":"user","content":options.prompt]],chatTemplate:.literal(template),addGenerationPrompt:true,truncation:false,maxLength:nil,tools:nil,additionalContext:["enable_thinking":false])
+                let ids = try renderPrompt([["role":"user","content":options.prompt]], budget: 0, generation: true)
                 let report = try ChronosValidation.compare(model:model,ids:ids,chunk:options.chunk,steps:options.validationSteps)
                 FileHandle.standardOutput.write(try JSONEncoder().encode(report)+Data([10]))
                 guard report.parityPassed else {throw ModelLibraryError.incompatible("Full-logit or continuation parity failed; the adapter remains experimental.")};return
@@ -198,10 +206,10 @@ import ParticleDesktopProtocol
                 var modelChanged=false
                 do {
                     let started = ProcessInfo.processInfo.systemUptime,readsBefore = model.expertReadBytes
-                    var ids = try tokenizer.applyChatTemplate(messages:renderMessages(messages),chatTemplate:.literal(template),addGenerationPrompt:true,truncation:false,maxLength:nil,tools:nil,additionalContext:["enable_thinking":options.budget != 0])
+                    var ids = try renderPrompt(messages, budget: options.budget, generation: true)
                     let frameControls=Dictionary(uniqueKeysWithValues:["<|start|>","<|channel|>","<|message|>","<|end|>","<|return|>"].compactMap{spelling -> (String,Int)? in tokenizer.convertTokenToId(spelling).map{(spelling,$0)}})
-                    if descriptor.graph != nil,options.budget == 0 {ids += GraphResponseFramer.instantSuffix(controls:frameControls,prompt:ids,decode:{tokenizer.decode(tokens:$0)},encode:{tokenizer.encode(text:$0,addSpecialTokens:false)})}
-                    let historicalInput = try tokenizer.applyChatTemplate(messages:renderMessages(messages),chatTemplate:.literal(template),addGenerationPrompt:false,truncation:false,maxLength:nil,tools:nil,additionalContext:["enable_thinking":options.budget != 0])
+                    if descriptor.graph != nil,inkling == nil,options.budget == 0 {ids += GraphResponseFramer.instantSuffix(controls:frameControls,prompt:ids,decode:{tokenizer.decode(tokens:$0)},encode:{tokenizer.encode(text:$0,addSpecialTokens:false)})}
+                    let historicalInput = try renderPrompt(messages, budget: options.budget, generation: false)
                     let stableBoundary = ids.starts(with:historicalInput) ? historicalInput.count : 0
                     guard ids.count+options.maxNew <= options.context else {throw ModelLibraryError.invalid("The prompt and reserved response exceed the configured context. Earlier turns were retained.")}
                     if options.desktop {event(["event":"input","utf8_sha256":DesktopTextIdentity.fingerprint(text)])}
@@ -229,6 +237,7 @@ import ParticleDesktopProtocol
                     var forcedFrameTokens=[Int](),frameTransitions=0
                     var framer=descriptor.graph == nil ? nil : GraphResponseFramer(controls:frameControls,prompt:ids,decode:{tokenizer.decode(tokens:$0)})
                     var thought=descriptor.graph == nil ? nil : GraphThoughtFramer(opening:tokenizer.convertTokenToId("<|channel>"),closing:tokenizer.convertTokenToId("<channel|>"),prompt:ids)
+                    var inklingReply = inkling.map { InklingReply($0, instant: options.budget == 0) }
                     let sampler = GenerateParameters(temperature:options.temperature,topP:0.95,topK:20).sampler()
                     var limiter = DesktopReasoningLimiter(budget:options.budget,openingToken:opening,closingToken:closing)
                     if thinkingInPrompt {limiter.accept(opening)}
@@ -238,6 +247,12 @@ import ParticleDesktopProtocol
                     }
                     for index in 0..<options.maxNew {
                         if cancellation.isCancelled {throw CancellationError()}
+                        if forcedFrameTokens.isEmpty, let inkling, let reply = inklingReply,
+                           options.budget >= 0, reply.isThinking, reply.analysisTokens >= options.budget {
+                            frameTransitions += 1
+                            guard frameTransitions <= 2 else { throw ModelLibraryError.invalid("The model repeatedly restarted private reasoning and was stopped.") }
+                            forcedFrameTokens = [inkling.end] + inkling.finalHeader
+                        }
                         if forcedFrameTokens.isEmpty,let frame=framer,options.budget >= 0,frame.isInAnalysis,frame.analysisTokens >= options.budget {
                             frameTransitions += 1
                             guard frameTransitions <= 2 else {throw ModelLibraryError.invalid("The model repeatedly restarted private reasoning and was stopped.")}
@@ -251,7 +266,7 @@ import ParticleDesktopProtocol
                         if limiter.exhausted {finish = "reasoning_limit";break}
                         output.append(token);limiter.accept(token)
                         if descriptor.graph != nil {
-                            let decoded=leadingPrefix+(framer?.append(token,decode:{tokenizer.decode(tokens:$0)}) ?? thought?.append(token,decode:{tokenizer.decode(tokens:$0)}) ?? tokenizer.decode(tokens:output))
+                            let decoded=leadingPrefix+(inklingReply?.append(token,decode:{tokenizer.decode(tokens:$0)}) ?? framer?.append(token,decode:{tokenizer.decode(tokens:$0)}) ?? thought?.append(token,decode:{tokenizer.decode(tokens:$0)}) ?? tokenizer.decode(tokens:output))
                             guard decoded.utf8.starts(with:emitted.utf8) else {throw ModelLibraryError.incompatible("The tokenizer rewrote an emitted prefix; this decoder needs a dedicated incremental implementation.")}
                             let stable=String(String.UnicodeScalarView(decoded.unicodeScalars.dropLast(16)))
                             if stable.utf8.count > emitted.utf8.count {
@@ -270,16 +285,16 @@ import ParticleDesktopProtocol
                         if index+1 < options.maxNew {last = try model.evaluate([token]);steps += 1}
                     }
                     if descriptor.graph != nil {
-                        let decoded=leadingPrefix+(framer?.text(decode:{tokenizer.decode(tokens:$0)}) ?? thought?.text(decode:{tokenizer.decode(tokens:$0)}) ?? tokenizer.decode(tokens:output))
+                        let decoded=leadingPrefix+(inklingReply?.publicText(decode:{tokenizer.decode(tokens:$0)}) ?? framer?.text(decode:{tokenizer.decode(tokens:$0)}) ?? thought?.text(decode:{tokenizer.decode(tokens:$0)}) ?? tokenizer.decode(tokens:output))
                         guard decoded.utf8.starts(with:emitted.utf8) else {throw ModelLibraryError.incompatible("The tokenizer changed its committed stream.")}
                         if decoded.hasSuffix("\u{fffd}") {throw ModelLibraryError.invalid("Output stopped inside an unfinished tokenizer byte sequence.")}
                         let suffix=try ChronosByteDecoder.suffix(decoded,emittedBytes:emitted.utf8.count);emitted=decoded
                         if options.desktop {event(["event":"text","text":suffix])}else{FileHandle.standardOutput.write(Data(suffix.utf8))}
                     }
-                    if (framer != nil || thought != nil),emitted.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {throw ModelLibraryError.invalid("The model reached its output allowance before producing a public reply. Your conversation was retained.")}
+                    if (framer != nil || thought != nil || inklingReply != nil),emitted.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {throw ModelLibraryError.invalid("The model reached its output allowance before producing a public reply. Your conversation was retained.")}
                     let finished = ProcessInfo.processInfo.systemUptime
                     if String(data:byteDecoder.bytes,encoding:.utf8) == nil {finish = "unicode_boundary";messages = previousMessages;try model.reset()}
-                    else if framer == nil && thought == nil && !(leadingPrefix+tokenizer.decode(tokens:output)).utf8.elementsEqual(emitted.utf8) {throw ModelLibraryError.incompatible("The tokenizer decoder does not match the qualified byte-level contract.")}
+                    else if framer == nil && thought == nil && inklingReply == nil && !(leadingPrefix+tokenizer.decode(tokens:output)).utf8.elementsEqual(emitted.utf8) {throw ModelLibraryError.incompatible("The tokenizer decoder does not match the qualified byte-level contract.")}
                     else if finish == "reasoning_limit" {messages = previousMessages;try model.reset()}
                     else {messages.append(["role":"assistant","content":emitted])}
                     if options.desktop {event(["event":"turn","text":emitted,"tokens":output.count,"decode_steps":steps,"decode_seconds":finished-prefilled,

@@ -16,12 +16,11 @@ The SwiftUI app uses a green, grain-textured ParticleDesign interface with PT Se
 - [Building from source](docs/BUILDING_PARTICLE.md)
 - [Model library, lossless conversion and adapter status](docs/MODEL_LIBRARY.md)
 
-Particle 0.6.1 restores **Sarvam 30B as Default**, alongside ten other main MoE models and three **Fast**
-models, with restricted search, verified `.particle` conversion and per-model expert
-controls. Open-ended model admission has been removed. Existing model files and
-conversations are preserved. See the [model library and supported sources](docs/MODEL_LIBRARY.md).
-The graph compiler handles conversion internally; compatible graph paths remain
-early-access Chat, with hardware-dependent memory and speed limits.
+Particle 0.6.2 adds **Inkling 2 Mini (RCO 3.5 bpw)** to Chat with native
+mixed-precision weights and streamed expert paging. The curated library has
+**Sarvam 30B as Default**, eleven other main models, and three **Fast** models.
+The library verifies `.particle` conversions and offers per-model runtime
+profiles. [Model library and supported sources](docs/MODEL_LIBRARY.md)
 
 The underlying engine is a TurboFieldfare fork adapted to the Sarvam 30B base model, with Swift/Metal inference and bounded MoE expert streaming from GGUF or native `.particle` packs. Churo names describe the assistant experience, not newly trained weights. Original licenses and technical attribution are retained. This source repository contains no model weights, credentials, chats, or build archives.
 

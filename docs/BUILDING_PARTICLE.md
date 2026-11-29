@@ -12,7 +12,7 @@ Scripts/particle test -c release --filter 'AgentHarnessTests|AgentPromptRenderin
 Scripts/build_particleone.sh --package-only --version 0.3.1
 ```
 
-For another development disk, set `PARTICLE_SD_ROOT` to its mounted path and place Xcode.app there. `PARTICLE_TOOLCHAIN=clt` explicitly selects Command Line Tools while retaining build/cache placement on the selected volume. See Scripts/particle-env.sh for paths. An installed application bundles its runtime/shaders and does not require Xcode or the SD card. User data stays in the compatibility directory `~/Library/Application Support/ParticleOne`.
+For another development disk, set `PARTICLE_SD_ROOT` to its mounted path and place Xcode.app there. Set `PARTICLE_XCODE_DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` to use an internal Xcode and keep build outputs and caches on the selected volume. `PARTICLE_TOOLCHAIN=clt` explicitly selects Command Line Tools. See Scripts/particle-env.sh for paths. An installed application bundles its runtime and shaders. User data stays in the compatibility directory `~/Library/Application Support/ParticleOne`.
 
 The package retains ParticleOne target and executable names and the original bundle identifier for data/update compatibility; its visible name is Particle. The `.particle` model is a directory pack rather than a single flat file.
 

@@ -34,6 +34,15 @@ import ParticleModelLibrary
             guard blocks.allSatisfy({codes[$0] != nil}),blocks.count == root["num_hidden_layers"] as? Int else {throw ModelLibraryError.invalid("Invalid Nemotron block schedule.")}
             root["hybrid_override_pattern"]=blocks.map{codes[$0]!}.joined()
         }
+        if type == "inkling2_loop" {
+            // RCO annotations describe how the exporter chose precision. Only
+            // the affine layout and per-module settings belong to MLX's decoder.
+            if var quant = (root["quantization"] ?? root["quantization_config"]) as? [String: Any] {
+                quant.removeValue(forKey:"method")
+                quant.removeValue(forKey:"calibration")
+                root["quantization"] = quant
+            }
+        }
         try scan(root)
         if let experts {
             func replace(_ path:ArraySlice<String>,_ object:inout [String:Any]) {
@@ -110,6 +119,7 @@ import ParticleModelLibrary
         let heads=max(1,text["num_attention_heads"] as? Int ?? 1),kvHeads=max(1,text["num_key_value_heads"] as? Int ?? heads)
         let headDim=max(1,text["head_dim"] as? Int ?? hidden/heads)
         let full=max(1,cache.filter{$0.isTrimmable}.count)
+        let inkling = (model as? InklingModel)?.c
         var expertBytes:Int64=0
         let routed=Set(projections.flatMap(\.tensors))
         for bank in Set(projections.map(\.bank)) {
@@ -120,7 +130,7 @@ import ParticleModelLibrary
         }
         let resident=sources.values.filter{!routed.contains($0.name) && !normalization.archived.contains($0.name)}.reduce(Int64(0)){$0+$1.bytes}
         var plan=ParticleGraphPlan(modelType:type,configurationSHA256:ParticleGraphPlan.digest(request.configuration),tensorsSHA256:try ParticleGraphPlan.tensorDigest(Array(sources.values)),projections:projections,routingFields:routing.keys.sorted(),nativeExperts:native,hiddenLayers:layers,
-            contextLimit:min(262144,max(4096,text["max_position_embeddings"] as? Int ?? 32768)),kvBytesPerToken:Int64(full)*Int64(kvHeads)*Int64(headDim)*8,cacheTypes:cache.map{String(describing:Swift.type(of:$0))},expertBytesPerSlot:expertBytes,residentBytes:resident,sourceTensorsSHA256:try ParticleGraphPlan.tensorDigest(request.tensors),assemblies:normalization.assemblies)
+            contextLimit:inkling?.context ?? min(262144,max(4096,text["max_position_embeddings"] as? Int ?? 32768)),kvBytesPerToken:inkling?.kvBytesPerToken ?? Int64(full)*Int64(kvHeads)*Int64(headDim)*8,cacheTypes:cache.map{String(describing:Swift.type(of:$0))},expertBytesPerSlot:expertBytes,residentBytes:resident,sourceTensorsSHA256:try ParticleGraphPlan.tensorDigest(request.tensors),assemblies:normalization.assemblies)
         plan.archivedTensors=normalization.archived.isEmpty ? nil : normalization.archived
         try plan.validate();return plan
     }

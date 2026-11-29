@@ -2,7 +2,7 @@
 export PARTICLE_SD_ROOT="${PARTICLE_SD_ROOT:-/Volumes/Particle}"
 export PARTICLE_TOOLCHAIN="${PARTICLE_TOOLCHAIN:-xcode}"
 case "$PARTICLE_TOOLCHAIN" in
-  xcode) export DEVELOPER_DIR="$PARTICLE_SD_ROOT/Xcode.app/Contents/Developer" ;;
+  xcode) export DEVELOPER_DIR="${PARTICLE_XCODE_DEVELOPER_DIR:-$PARTICLE_SD_ROOT/Xcode.app/Contents/Developer}" ;;
   clt) export DEVELOPER_DIR="/Library/Developer/CommandLineTools" ;;
   *) printf 'Unknown PARTICLE_TOOLCHAIN: %s\n' "$PARTICLE_TOOLCHAIN" >&2; return 1 2>/dev/null || exit 1 ;;
 esac

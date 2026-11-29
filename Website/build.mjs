@@ -5,7 +5,7 @@ const escape = value => String(value).replace(/[&<>"']/g, character => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
 }[character]));
 const models = JSON.parse(await readFile(new URL('models.json', root), 'utf8'));
-if (models.length !== 14 || models.filter(model => model.group === 'default').length !== 1) {
+if (models.length !== 15 || models.filter(model => model.group === 'default').length !== 1) {
   throw Error('Unexpected model collection');
 }
 const featuredOrder = ['sarvam', 'nemotron', 'gpt-oss', 'qwen36'];
@@ -42,4 +42,4 @@ for (const folder of ['assets', 'fonts']) {
   });
 }
 await writeFile(new URL('index.html', out), html);
-console.log('Built Particle website: system theme, fourteen models, self-hosted assets.');
+console.log(`Built Particle website with ${models.length} models and self-hosted assets.`);

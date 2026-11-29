@@ -6,7 +6,7 @@ A compact static site: product preview, model selection and installation. The de
 
 ## Build
 
-Node 22 or newer: `node Website/build.mjs`. Serve `Website/dist` using a static server. `models.json` supplies four featured choices: Sarvam 30B (Default), Nemotron, GPT-OSS-20B and Qwen3.6-35B-A3B, plus ten additional model rows. The featured selector supports keyboard navigation; without JavaScript, all four model panels remain readable. Additional models and installation details use native disclosure elements. The install/update command follows GitHub's latest release.
+Node 22 or newer. Run `node Website/build.mjs` and serve `Website/dist` using a static server. The four featured models are Sarvam 30B (Default), Nemotron, GPT-OSS-20B and Qwen3.6-35B-A3B. Eleven additional models appear in the model list. The featured selector supports keyboard navigation, and all four model panels remain readable without JavaScript. Additional models and installation details use native disclosure elements. The install/update command follows GitHub's latest release.
 
 `prefers-color-scheme` controls the entire site's appearance and preview image, including live system changes. Dark background is #20241F. There is no theme toggle, theme script, stored theme or animation framework. JavaScript handles the copy button and accessible featured-model tabs; reading, navigation, disclosures and appearance work without it.
 

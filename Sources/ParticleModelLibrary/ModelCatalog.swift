@@ -3,6 +3,8 @@ import Foundation
 /// Deliberately curated product scope. Graph availability never adds a model
 /// to this catalog, and a matching name alone never qualifies its runtime.
 public enum ModelCatalog {
+    public static let inklingRepository = "hermitdave/Inkling-2-Mini-MLX-RCO-3.5bpw"
+    public static let inklingRevision = "ed3f35e6a047ae43e16ee09657102db56938363e"
     public struct Entry:Identifiable,Sendable,Equatable {
         public let id:String,name:String,repository:String,official:String,type:String
         public let hidden:Int,layers:Int,experts:Int
@@ -26,6 +28,7 @@ public enum ModelCatalog {
         .init(id:"qwen3",name:"Qwen3-30B-A3B",repository:"mlx-community/Qwen3-30B-A3B-4bit",official:"Qwen/Qwen3-30B-A3B",type:"qwen3_moe",hidden:2048,layers:48,experts:128,fast:false),
         .init(id:"gptoss",name:"GPT-OSS-20B",repository:"mlx-community/gpt-oss-20b-MXFP4-Q8",official:"openai/gpt-oss-20b",type:"gpt_oss",hidden:2880,layers:24,experts:32,fast:false),
         .init(id:"deepseek-coder",name:"DeepSeek-Coder-V2-Lite-Instruct",repository:"mlx-community/DeepSeek-Coder-V2-Lite-Instruct-4bit",official:"deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct",type:"deepseek_v2",hidden:2048,layers:27,experts:64,fast:false),
+        .init(id:"inkling2-mini",name:"Inkling 2 Mini (RCO 3.5 bpw)",repository:inklingRepository,official:inklingRepository,type:"inkling2_loop",hidden:2304,layers:24,experts:128,fast:false),
         .init(id:"qwen15",name:"Qwen1.5-MoE-A2.7B-Chat",repository:"mlx-community/Qwen1.5-MoE-A2.7B-Chat-4bit",official:"Qwen/Qwen1.5-MoE-A2.7B-Chat",type:"qwen2_moe",hidden:2048,layers:24,experts:60,fast:true),
         .init(id:"deepseek-moe",name:"DeepSeekMoE-16B-Chat",repository:"BlueMoonlight/deepseek-moe-16b-chat-mlx-4Bit",official:"deepseek-ai/deepseek-moe-16b-chat",type:"deepseek",hidden:2048,layers:28,experts:64,fast:true),
         .init(id:"minicpm",name:"MiniCPM-MoE-8x2B",repository:"openbmb/MiniCPM-MoE-8x2B",official:"openbmb/MiniCPM-MoE-8x2B",type:"minicpm",hidden:2304,layers:40,experts:8,fast:true)
@@ -34,11 +37,12 @@ public enum ModelCatalog {
         guard entry(configuration:configuration,repository:repository)?.id == "deepseek-moe" else{return nil}
         return "{{ bos_token }}{% for message in messages %}{% if message['role'] == 'user' %}{{ 'User: ' + message['content'] + '\\n\\n' }}{% elif message['role'] == 'assistant' %}{{ 'Assistant: ' + message['content'] + eos_token + '\\n' }}{% else %}{{ message['content'] + '\\n\\n' }}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ 'Assistant:' }}{% endif %}"
     }
-    public static let outsideCatalog="This model is outside Particle’s curated library. Choose the default Sarvam 30B model, ten other main models, or three Fast models. Existing files and conversations are preserved."
+    public static let outsideCatalog="This model is outside Particle’s curated library. Choose Sarvam 30B or another model listed in Models. Existing files and conversations are preserved."
     public static func entry(repository:String)->Entry? {
         let repo=repository.lowercased()
         return entries.first { entry in
             if [entry.repository,entry.official].contains(where:{$0.lowercased() == repo}) {return true}
+            if entry.repository == inklingRepository {return false}
             let base=entry.repository.split(separator:"/",maxSplits:1).last!.lowercased()
             guard repo.hasPrefix("mlx-community/") else {return false}
             let stem=base.replacingOccurrences(of:"-(?:[234568]bit(?:-mlx)?|mxfp4-q[48])$",with:"",options:.regularExpression)

@@ -10,6 +10,11 @@ The older app cannot gain an updater without being replaced once. Run `Scripts/p
 
 ## Publish future local builds
 
+Minor upgrades append or increment a fourth component, for example `0.6.1.1`.
+Features and model additions increment the third component and drop the fourth,
+for example `0.6.2`. Sparkle orders releases using the increasing build number
+in the separately signed appcast.
+
 ```sh
 cd /Users/lakshyaprajapati/Repositories/Particle
 Scripts/release_particleone.sh
@@ -25,7 +30,7 @@ To stop the development server: `launchctl bootout gui/$(id -u)/app.particleone.
 
 ## Public distribution
 
-No public app archive/feed has been published. Supply an HTTPS `--update-feed` and matching `--update-public-key` when packaging a public build, host a signed appcast and signed archives, and use a Developer ID identity plus notarization for distribution. HTTPS builds poll every six hours. The local publisher intentionally refuses nonlocal channels. Model releases remain independent of app updates. The app supports both Homebrew cask installation and in-app updates; do not run both installers concurrently.
+Public tester archives and the checksum-verifying installer are published through GitHub Releases. The signed in-app channel on the development Mac uses the loopback feed. An HTTPS in-app channel requires a matching `--update-feed` and `--update-public-key` at packaging time, plus a hosted signed appcast and archive. Developer ID signing and notarization are separate distribution steps. HTTPS builds poll every six hours. [GitHub Releases](https://github.com/MathObsession/Particle/releases)
 
 References: [Sparkle setup](https://sparkle-project.org/documentation/), [publishing](https://sparkle-project.org/documentation/publishing/), [customization](https://sparkle-project.org/documentation/customization/).
 

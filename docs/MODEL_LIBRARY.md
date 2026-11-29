@@ -1,6 +1,6 @@
 # Curated MoE model library
 
-Particle 0.6.1 offers Sarvam 30B as Default, ten other main models, and three Fast models. Open-ended model support remains removed. Search filters these entries and accepts only approved source/quantization variants; it no longer searches arbitrary Hugging Face models. Graph availability cannot add models to the product catalog.
+The model library offers Sarvam 30B as Default, eleven other main models, and three Fast models. Search filters these entries and accepts only approved source and quantization variants. Graph availability cannot add models to the product catalog.
 
 ## Models
 
@@ -17,6 +17,7 @@ Particle 0.6.1 offers Sarvam 30B as Default, ten other main models, and three Fa
 | Qwen3-30B-A3B | [mlx-community/Qwen3-30B-A3B-4bit](https://huggingface.co/mlx-community/Qwen3-30B-A3B-4bit) |
 | GPT-OSS-20B | [mlx-community/gpt-oss-20b-MXFP4-Q8](https://huggingface.co/mlx-community/gpt-oss-20b-MXFP4-Q8) |
 | DeepSeek-Coder-V2-Lite-Instruct | [mlx-community/DeepSeek-Coder-V2-Lite-Instruct-4bit](https://huggingface.co/mlx-community/DeepSeek-Coder-V2-Lite-Instruct-4bit) |
+| Inkling 2 Mini (RCO 3.5 bpw) | [hermitdave/Inkling-2-Mini-MLX-RCO-3.5bpw](https://huggingface.co/hermitdave/Inkling-2-Mini-MLX-RCO-3.5bpw/tree/ed3f35e6a047ae43e16ee09657102db56938363e) |
 
 ## Fast
 
@@ -40,11 +41,15 @@ MiniCPM's original PyTorch ZIP64 state dictionary can be inspected and ingested 
 
 Each installed supported model has its own expert count, cache, read workers, prompt chunk and context profile. Switching to a shorter-context model also bounds its response allowance. Native expert selection is the reference; reducing experts remains explicitly experimental. New graph paths are early-access Chat; model names containing Coder do not by themselves qualify coding-tool execution.
 
+Inkling 2 Mini uses a native text graph with 48 layer visits, bounded expert paging, and separate sliding-window or full-attention state and short-convolution history per visit. The converter keeps the mixed 3/4/6/8-bit affine matrices in their original format. The fused gate/up projection stays packed, prefill evaluates up to 16 rows per work unit, and only its last row is projected to vocabulary logits. The per-model profile sizes expert slots and context for the Mac, with a 32,768-token implementation ceiling. Native eight-expert routing is the reference. The indexed trunk occupies about 12.77 GB before pack alignment and metadata.
+
+Inkling support in Particle covers text Chat, including Instant and Thinking. Indexed vision tensors are preserved in the pack’s source-only archive. The separately published DSpark/MTP sidecar, image input, quantized KV and Code tools are outside this adapter. Publisher memory and throughput figures use a different runtime and machine. [Pinned model card](https://huggingface.co/hermitdave/Inkling-2-Mini-MLX-RCO-3.5bpw/tree/ed3f35e6a047ae43e16ee09657102db56938363e)
+
 ## Existing installations
 
 The original Sarvam backend and pinned, verified v1 pack are restored as Default. Churo Chat and Churo Code retain their existing prompts, formatting, expert settings and worker. Existing Sarvam paths register in place without copying weights. Chronos, Mixtral and other models outside the collection remain unavailable for selection. Their files, registry entries and conversations are retained; Installed explains the change and still allows removal. First launch opens the curated library instead of automatically downloading Sarvam. No old model files or chats are deleted during the catalog change.
 
-The existing ParticleDesign PNG grain/wash materials, green palette, PT Serif/Poppins/Space Mono and dark background remain in use. All fourteen entries are visible immediately; Install appears only after inspection passes. Cached compatible revisions avoid repeating tensor-header inspection during ordinary browsing.
+All curated entries are visible immediately. Install appears only after inspection passes. Cached compatible revisions avoid repeating tensor-header inspection during ordinary browsing.
 
 ## Evidence and limits
 
