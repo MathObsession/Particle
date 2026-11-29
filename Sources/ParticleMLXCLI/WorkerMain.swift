@@ -16,6 +16,7 @@ import ParticleDesktopProtocol
         var validateReference = false,gathered = true
         var validationSteps = 64
         var benchmarkSession: String?
+        var inklingDraft: String?
         var desktop = false,interactive = false,experimental = false
         init(_ args:[String]) throws {
             var i = 0
@@ -35,6 +36,7 @@ import ParticleDesktopProtocol
                 case "--validate-reference":validateReference = true
                 case "--validation-steps":validationSteps = Int(try value()) ?? 0
                 case "--benchmark-session":benchmarkSession = try value()
+                case "--inkling-draft":inklingDraft = try value()
                 case "--expert-execution":let mode = try value();guard ["grouped","gathered"].contains(mode) else {throw ModelLibraryError.invalid("Unknown expert execution mode.")};gathered = mode == "gathered"
                 case "--reasoning-budget":budget = Int(try value()) ?? -2
                 case "--desktop-events":desktop = true
@@ -69,7 +71,7 @@ import ParticleDesktopProtocol
             return
         }
         if CommandLine.arguments.contains("--help") {
-            print("ParticleMLXCLI --model <v2.particle> --prompt <text> [--interactive] [--desktop-events] --allow-unqualified-run\n--max-context 32768 --max-new 256 --active-experts <native by default> --expert-cache-slots 12 --prefill-chunk 128 --reasoning-budget 0\n--expert-execution gathered (upstream math; default) | grouped (experimental; full-logit parity has failed)\nExperimental Qwen3.5 MoE streaming worker. Native eight-expert routing is the reference; reduced counts change the model.");return
+            print("ParticleMLXCLI --model <pack.particle> --prompt <text> [--interactive] [--desktop-events] --allow-unqualified-run\n--max-context 32768 --max-new 256 --active-experts <native by default> --expert-cache-slots 12 --prefill-chunk 128 --reasoning-budget 0\n--expert-execution gathered (upstream math; default) | grouped (experimental; full-logit parity has failed)\n--inkling-draft <pinned DFlash2 safetensors> enables experimental speculative decoding for Inkling 2 Mini.");return
         }
         do {
             var options = try Options(Array(CommandLine.arguments.dropFirst()))
@@ -84,10 +86,17 @@ import ParticleDesktopProtocol
             if options.slots == 0 {options.slots=ModelRuntimeProfile(model:descriptor).slots}
             if options.context == 0 {options.context=ModelRuntimeProfile(model:descriptor).context}
             guard options.context <= descriptor.contextLimit,options.maxNew < options.context else {throw ModelLibraryError.invalid("Execution settings exceed the source model's context limit.")}
+            if options.inklingDraft != nil,
+               !InklingDraftCheckpoint.supports(descriptor) || options.benchmarkSession != nil || options.validateReference {
+                throw ModelLibraryError.invalid("DFlash2 requires the pinned Inkling 2 Mini chat checkpoint.")
+            }
             let model:any ParticleStreamedModel
             if descriptor.graph != nil {model=try await CompiledGraphModel(path:URL(fileURLWithPath:options.model),slots:options.slots,activeExperts:options.experts,readWorkers:options.readWorkers,cancellation:cancellation)}
             else {model=try ChronosModel(path:URL(fileURLWithPath:options.model),slots:options.slots,activeExperts:options.experts,readWorkers:options.readWorkers,cancellation:cancellation)}
             model.setGatheredExecution(options.gathered)
+            let draftModel = options.inklingDraft == nil ? nil : model as? CompiledGraphModel
+            var draftCandidate = options.inklingDraft.map { URL(fileURLWithPath: $0) }
+            var draftSetupIssue: String?
             let folder = URL(fileURLWithPath:options.model).appendingPathComponent("tokenizer")
             let configuration = LanguageModelConfigurationFromHub(modelFolder:folder)
             guard let config = try await configuration.tokenizerConfig else {throw ModelLibraryError.invalid("Missing tokenizer configuration.")}
@@ -212,6 +221,18 @@ import ParticleDesktopProtocol
                     let historicalInput = try renderPrompt(messages, budget: options.budget, generation: false)
                     let stableBoundary = ids.starts(with:historicalInput) ? historicalInput.count : 0
                     guard ids.count+options.maxNew <= options.context else {throw ModelLibraryError.invalid("The prompt and reserved response exceed the configured context. Earlier turns were retained.")}
+                    if let candidate = draftCandidate, let draftModel, FileManager.default.fileExists(atPath: candidate.path) {
+                        do {
+                            try draftModel.configureDraft(candidate)
+                            Memory.cacheLimit = 32 * 1024 * 1024
+                            draftCandidate = nil
+                            draftSetupIssue = nil
+                        } catch {
+                            if draftSetupIssue == nil { log("Particle: DFlash2 unavailable. " + error.localizedDescription) }
+                            draftSetupIssue = "the companion file could not be verified"
+                            if !options.desktop { draftCandidate = nil }
+                        }
+                    }
                     if options.desktop {event(["event":"input","utf8_sha256":DesktopTextIdentity.fingerprint(text)])}
                     modelChanged=true
                     let reused = try model.rewindForPrompt(ids)
@@ -229,10 +250,12 @@ import ParticleDesktopProtocol
                     guard var last = logits else {throw ModelLibraryError.invalid("A generation boundary must contain new prompt tokens.")}
                     if stableBoundary == 0 {model.saveCheckpoint()}
                     let prefilled = ProcessInfo.processInfo.systemUptime
+                    let readsAtDecode = model.expertReadBytes
+                    let proposedBefore = draftModel?.draftProposals ?? 0, acceptedBefore = draftModel?.draftAccepted ?? 0
                     let opened=ids.lastIndex(of:opening),closed=ids.lastIndex(of:closing)
                     let thinkingInPrompt=opened.map{index in closed.map{index > $0} ?? true} ?? false
                     let leadingPrefix=thinkingInPrompt ? "<think>" : ""
-                    var output = [Int](),emitted = leadingPrefix,steps = 0,finish = "length"
+                    var output = [Int](),emitted = leadingPrefix,steps = 0,decodeTokens = 0,finish = "length"
                     var byteDecoder = ChronosByteDecoder()
                     var forcedFrameTokens=[Int](),frameTransitions=0
                     var framer=descriptor.graph == nil ? nil : GraphResponseFramer(controls:frameControls,prompt:ids,decode:{tokenizer.decode(tokens:$0)})
@@ -282,8 +305,16 @@ import ParticleDesktopProtocol
                             if options.desktop {event(["event":"text","text":suffix])}else{FileHandle.standardOutput.write(Data(suffix.utf8))}
                         }
                         }
-                        if index+1 < options.maxNew {last = try model.evaluate([token]);steps += 1}
+                        if index+1 < options.maxNew {
+                            if let draftModel {
+                                let result=try draftModel.evaluateNext(token,remaining:options.maxNew-index-1)
+                                last=result.logits
+                                if result.forwarded {steps += 1}
+                            } else {last = try model.evaluate([token]);steps += 1}
+                            decodeTokens += 1
+                        }
                     }
+                    draftModel?.finishDraftRound()
                     if descriptor.graph != nil {
                         let decoded=leadingPrefix+(inklingReply?.publicText(decode:{tokenizer.decode(tokens:$0)}) ?? framer?.text(decode:{tokenizer.decode(tokens:$0)}) ?? thought?.text(decode:{tokenizer.decode(tokens:$0)}) ?? tokenizer.decode(tokens:output))
                         guard decoded.utf8.starts(with:emitted.utf8) else {throw ModelLibraryError.incompatible("The tokenizer changed its committed stream.")}
@@ -297,9 +328,23 @@ import ParticleDesktopProtocol
                     else if framer == nil && thought == nil && inklingReply == nil && !(leadingPrefix+tokenizer.decode(tokens:output)).utf8.elementsEqual(emitted.utf8) {throw ModelLibraryError.incompatible("The tokenizer decoder does not match the qualified byte-level contract.")}
                     else if finish == "reasoning_limit" {messages = previousMessages;try model.reset()}
                     else {messages.append(["role":"assistant","content":emitted])}
-                    if options.desktop {event(["event":"turn","text":emitted,"tokens":output.count,"decode_steps":steps,"decode_seconds":finished-prefilled,
-                        "context_used":model.tokens.count,"context_limit":options.context,"finish":finish,"reused":reused,"prefill_seconds":prefilled-started,"source_read_bytes":model.expertReadBytes-readsBefore,"assistant_prefix_tokens":thinkingInPrompt ? 1 : 0,"active_experts":options.experts])}
-                    else {print();log(String(format:"Particle: %d decode steps in %.2fs · %.2f tok/s · %d retained tokens",steps,finished-prefilled,Double(steps)/max(0.001,finished-prefilled),reused))}
+                    let draftIssue = draftModel?.draftBackoff ?? draftSetupIssue ?? (draftCandidate == nil ? nil : "the companion download is pending")
+                    if let draftIssue { log("Particle: DFlash2 used serial decode because \(draftIssue).") }
+                    if options.desktop {event(["event":"turn","text":emitted,"tokens":output.count,"decode_steps":steps,"decode_tokens":decodeTokens,"decode_seconds":finished-prefilled,
+                        "context_used":model.tokens.count,"context_limit":options.context,"finish":finish,"reused":reused,"prefill_seconds":prefilled-started,"source_read_bytes":model.expertReadBytes-readsBefore,"assistant_prefix_tokens":thinkingInPrompt ? 1 : 0,"active_experts":options.experts,
+                        "draft_proposed":(draftModel?.draftProposals ?? 0)-proposedBefore,"draft_accepted":(draftModel?.draftAccepted ?? 0)-acceptedBefore,
+                        "draft_status":draftIssue ?? (draftModel == nil ? "" : "ready")])}
+                    else {
+                        print()
+                        if let draftModel {
+                            log(String(format:"Particle: %d output tokens, %d target calls in %.2fs · %.2f tok/s · accepted %d/%d proposals · %.1f MiB/token expert reads · %d retained tokens",
+                                output.count,steps,finished-prefilled,Double(decodeTokens)/max(0.001,finished-prefilled),
+                                draftModel.draftAccepted-acceptedBefore,draftModel.draftProposals-proposedBefore,
+                                Double(model.expertReadBytes-readsAtDecode)/Double(max(1,decodeTokens))/1_048_576,reused))
+                        } else {
+                            log(String(format:"Particle: %d decode steps in %.2fs · %.2f tok/s · %d retained tokens",steps,finished-prefilled,Double(steps)/max(0.001,finished-prefilled),reused))
+                        }
+                    }
                 } catch {
                     messages = previousMessages;if modelChanged {try model.reset()}
                     if options.desktop {event(["event":error is CancellationError ? "cancelled" : "error","message":error is CancellationError ? "Stopped safely. Incomplete model state was discarded." : error.localizedDescription])}

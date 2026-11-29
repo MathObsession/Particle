@@ -8,13 +8,18 @@ public struct ResponseMetrics:Codable,Sendable,Equatable {
     public let decodeSeconds:Double
     public let contextTokens:Int?
     public let contextLimit:Int?
-    public init?(outputTokens:Int,decodeSteps:Int,decodeSeconds:Double,contextTokens:Int?=nil,contextLimit:Int?=nil){
+    public let decodeTokens:Int?
+    public init?(outputTokens:Int,decodeSteps:Int,decodeSeconds:Double,contextTokens:Int?=nil,contextLimit:Int?=nil,decodeTokens:Int?=nil){
         guard outputTokens>=0,decodeSteps>=0,decodeSteps<=outputTokens,decodeSeconds.isFinite,decodeSeconds>=0,
+              decodeTokens.map({(decodeSteps...outputTokens).contains($0)}) ?? true,
               contextTokens.map({$0>=0}) ?? true,contextLimit.map({$0>0}) ?? true else{return nil}
-        self.outputTokens=outputTokens;self.decodeSteps=decodeSteps;self.decodeSeconds=decodeSeconds;self.contextTokens=contextTokens;self.contextLimit=contextLimit
+        self.outputTokens=outputTokens;self.decodeSteps=decodeSteps;self.decodeSeconds=decodeSeconds;self.contextTokens=contextTokens;self.contextLimit=contextLimit;self.decodeTokens=decodeTokens
     }
-    public var isValid:Bool {outputTokens>=0 && decodeSteps>=0 && decodeSteps<=outputTokens && decodeSeconds.isFinite && decodeSeconds>=0}
-    public var tokensPerSecond:Double? {guard isValid,decodeSteps>0,decodeSeconds>0 else{return nil};let result=Double(decodeSteps)/decodeSeconds;return result.isFinite ? result : nil}
+    public var isValid:Bool {
+        outputTokens>=0 && decodeSteps>=0 && decodeSteps<=outputTokens && decodeSeconds.isFinite && decodeSeconds>=0 &&
+        (decodeTokens.map { (decodeSteps...outputTokens).contains($0) } ?? true)
+    }
+    public var tokensPerSecond:Double? {let count=decodeTokens ?? decodeSteps;guard isValid,count>0,count<=outputTokens,decodeSeconds>0 else{return nil};let result=Double(count)/decodeSeconds;return result.isFinite ? result : nil}
 }
 public struct ChatMessage: Codable, Identifiable, Sendable, Equatable {
     public var id=UUID()

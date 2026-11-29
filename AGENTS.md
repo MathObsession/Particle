@@ -6,6 +6,8 @@ Release retention is a standing user requirement (27 October 2026): whenever cre
 
 Minor upgrades use a fourth version component, such as `0.6.1.1`. Features and model additions increment the third component and drop any fourth component, such as `0.6.2`.
 
+Every version change includes a verified installation at `~/Applications/Particle.app` on this Mac. Launch that copy and confirm its version and build before reporting the release complete.
+
 Use `Scripts/particle` for doctor, resolve, build, manifest, test, and xcode commands. The default toolchain is `/Volumes/Particle/Xcode.app/Contents/Developer`. Build outputs and compiler/dependency caches belong on the SD card. The user explicitly approved a separate, bounded internal SSD expert-data cache: `~/Library/Caches/Particle/Experts/`, 4096 MiB of payload by default. The user subsequently approved up to 18432 MiB for the new bounded SSD tier and a verified .particle model conversion. Keep the original GGUF intact. Legacy victim caching remains available; read-through and complete-mirror profiles are explicit choices. A complete mirror must replace the partial cache within one budget, never add a redundant full copy. Use `--no-ssd-cache` for SD-only expert-read controls. `PARTICLE_TOOLCHAIN=clt` explicitly selects installed Command Line Tools as a fallback.
 
 The Sarvam model is `/Volumes/Particle/Models/sarvam-30b/sarvam-30b-q4_k_m.gguf`, exposed as `PARTICLE_MODEL_PATH`. It is a Q4_K_M GGUF containing Q4_K, Q5_K, Q6_K, and FP32 tensors. The legacy TurboFieldfare engine is Gemma-specific. ParticleCLI uses the separate ParticleGGUF/ParticleCore Sarvam path; never pass the Sarvam GGUF to the legacy loader.

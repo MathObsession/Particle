@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import MLX
 import MLXNN
 import MLXLLM
@@ -31,6 +32,21 @@ extension ChronosModel:ParticleStreamedModel {}
     private(set) var currentLogits:MLXArray?
     private var checkpointLogits:MLXArray?
     private var rowLimit=128
+    private var draft: InklingDFlash?
+    private var draftSource: URL?
+    private var pendingFeatures: MLXArray?
+    private var draftSpeed=InklingDraftSpeed()
+    private let maxProposals = ProcessInfo.processInfo.physicalMemory <= 8 * 1024 * 1024 * 1024 ? 1 : 2
+    private(set) var draftBackoff: String?
+    private struct Verification {
+        let proposals: [Int]
+        let logits, features: MLXArray
+        let started: TimeInterval
+        var accepted = 0
+    }
+    private var verification: Verification?
+    private(set) var draftProposals = 0
+    private(set) var draftAccepted = 0
     var expertReadBytes:Int64 {store.readBytes}
     init(path:URL,slots:Int,activeExperts:Int,readWorkers:Int,cancellation:ParticleCancellation?) async throws {
         reader=try ParticleV2Reader(path:path)
@@ -87,7 +103,18 @@ extension ChronosModel:ParticleStreamedModel {}
         try model.update(parameters:.unflattened(weights),verify:.all)
         eval(model.parameters());try model.prepare();cache=try model.newCache(parameters:nil)
     }
-    func reset() throws {cache=try model.newCache(parameters:nil);tokens=[];checkpoint=[:];trimmed=[];checkpointPosition=0;currentLogits=nil;checkpointLogits=nil;store.failure=nil;store.clearLeases()}
+    func reset() throws {
+        verification=nil;draft?.reset();pendingFeatures=nil
+        cache=try model.newCache(parameters:nil);tokens=[];checkpoint=[:];trimmed=[];checkpointPosition=0;currentLogits=nil;checkpointLogits=nil;store.failure=nil;store.clearLeases()
+    }
+    func configureDraft(_ path: URL) throws {
+        guard let inkling=model as? InklingModel, inkling.c.hidden == 2304, inkling.c.visits.count == 48,
+              InklingDraftCheckpoint.supports(reader.manifest.model) else {
+            throw ModelLibraryError.incompatible("DFlash2 is supported with the pinned Inkling 2 Mini target.")
+        }
+        try InklingDraftCheckpoint.validateSize(path)
+        draftSource=path
+    }
     func setReference(_ enabled:Bool) {store.reference=enabled}
     func setGatheredExecution(_ enabled:Bool) {}
     func saveCheckpoint() {
@@ -96,8 +123,11 @@ extension ChronosModel:ParticleStreamedModel {}
         checkpointPosition=tokens.count;checkpointLogits=currentLogits
     }
     func rewindForPrompt(_ prompt:[Int]) throws -> Int {
+        finishDraftRound()
         let common=zip(prompt,tokens).prefix(while:{$0 == $1}).count
         if common == tokens.count {return common}
+        draft?.reset()
+        pendingFeatures=nil
         if checkpointPosition > 0,common >= checkpointPosition {
             for (index,state) in checkpoint {cache[index]=state.copy()}
             for index in trimmed {
@@ -110,17 +140,146 @@ extension ChronosModel:ParticleStreamedModel {}
     }
     func evaluate(_ input:[Int]) throws -> MLXArray {
         guard !input.isEmpty,input.count <= 128 else {throw ModelLibraryError.invalid("Invalid graph prompt chunk.")}
+        if draftSource != nil, store.memoryUnderPressure { stopDraft("macOS reported memory pressure") }
         if input.count > rowLimit {
             var last:MLXArray?;for start in stride(from:0,to:input.count,by:rowLimit) {last=try evaluate(Array(input[start..<min(input.count,start+rowLimit)]))};return last!
         }
         return try autoreleasepool {
             defer{store.clearLeases()}
             let ids=MLXArray(input.map(Int32.init)).expandedDimensions(axis:0)
-            let output=(model as? InklingModel)?.logits(ids,cache:cache,lastOnly:true) ?? model(ids,cache:cache)
+            let output: MLXArray
+            if draftSource != nil, let inkling=model as? InklingModel {
+                let (logits, features)=inkling.draftEvaluation(ids,cache:cache,lastOnly:true)
+                output=logits
+                rememberFeatures(features)
+            } else {
+                output=(model as? InklingModel)?.logits(ids,cache:cache,lastOnly:true) ?? model(ids,cache:cache)
+            }
             let last=output[0,-1]
             eval([last]+cache.flatMap{$0.state})
             if let error=store.failure {throw error}
             tokens+=input;currentLogits=last;return last
         }
+    }
+
+    private func rememberFeatures(_ features: MLXArray) {
+        let combined=pendingFeatures.map { concatenated([$0,features],axis:1) } ?? features
+        let first=max(0,combined.dim(1)-InklingDFlash.window)
+        pendingFeatures=contiguous(combined[0...,first...,0...])
+        eval(pendingFeatures!)
+    }
+
+    func finishDraftRound() {
+        guard let round=verification, let inkling=model as? InklingModel else { return }
+        let kept=round.accepted+1
+        inkling.finishVerification(cache,keeping:kept)
+        verification=nil
+        if draftSpeed.shouldStop(seconds:ProcessInfo.processInfo.systemUptime-round.started,committed:kept) {
+            stopDraft("verification did not improve on serial decoding enough")
+        } else {
+            rememberFeatures(round.features[0..., ..<kept, 0...])
+        }
+    }
+
+    private func stopDraft(_ reason: String) {
+        draftBackoff=reason
+        draft=nil
+        draftSource=nil
+        pendingFeatures=nil
+        Memory.cacheLimit = 96 * 1024 * 1024
+        Memory.clearCache()
+    }
+
+    private func draftFits(loading: Bool) -> Bool {
+        guard !store.memoryUnderPressure else {return false}
+        let physical = ProcessInfo.processInfo.physicalMemory
+        let reserve = (loading ? 768 : 512) * 1024 * 1024
+        let limit = min(Memory.memoryLimit, Int(physical * 15 / 32))
+        guard limit > reserve, Memory.activeMemory < limit-reserve else {return false}
+        var info=task_vm_info_data_t()
+        var count=mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size/MemoryLayout<natural_t>.size)
+        let status=withUnsafeMutablePointer(to:&info) {
+            $0.withMemoryRebound(to:integer_t.self,capacity:Int(count)) {
+                task_info(mach_task_self_,task_flavor_t(TASK_VM_INFO),$0,&count)
+            }
+        }
+        return status == KERN_SUCCESS && info.phys_footprint < UInt64(limit-reserve)
+    }
+
+    /// The worker still samples the target once at every output position. An
+    /// accepted proposal can reuse its verified row. A mismatch rolls back the
+    /// uncommitted attention and convolution suffix before evaluating it.
+    func evaluateNext(_ token: Int, remaining: Int) throws -> (logits: MLXArray, forwarded: Bool) {
+        if var round=verification {
+            if round.proposals[round.accepted] == token {
+                draftAccepted += 1
+                round.accepted += 1
+                tokens.append(token)
+                let row=round.logits[0,round.accepted]
+                currentLogits=row
+                verification=round
+                if round.accepted == round.proposals.count {finishDraftRound()}
+                return (row,false)
+            }
+            finishDraftRound()
+        }
+        if draftSource != nil && !draftSpeed.ready {
+            let started=ProcessInfo.processInfo.systemUptime
+            let logits=try evaluate([token])
+            draftSpeed.recordSerial(seconds:ProcessInfo.processInfo.systemUptime-started)
+            return (logits,true)
+        }
+        if let source=draftSource, remaining >= 2, pendingFeatures != nil {
+            if !draftFits(loading:draft == nil) {stopDraft("memory headroom was too low")}
+            else if draft == nil {
+                do {
+                    draft=try autoreleasepool { try InklingDFlash(source:source, cancelled:store.cancellation) }
+                    Memory.clearCache()
+                }
+                catch is CancellationError { throw CancellationError() }
+                catch {stopDraft("the draft could not be loaded: "+error.localizedDescription)}
+            }
+        }
+        guard let draft, let inkling=model as? InklingModel, remaining >= 2, let features=pendingFeatures else {
+            return (try evaluate([token]),true)
+        }
+        return try autoreleasepool {
+            let started=ProcessInfo.processInfo.systemUptime
+            defer {store.clearLeases()}
+            draft.append(features:features,at:tokens.count-features.dim(1))
+            pendingFeatures=nil
+            let proposals=draft.propose(anchor:token,count:min(maxProposals,remaining-1),position:tokens.count,model:inkling)
+            draftProposals += proposals.count
+            let block=MLXArray(([token]+proposals).map(Int32.init)).expandedDimensions(axis:0)
+            inkling.beginVerification(cache)
+            let (rows,captured)=inkling.draftEvaluation(block,cache:cache,lastOnly:false)
+            eval([rows,captured]+cache.flatMap{$0.state})
+            if let failure=store.failure {throw failure}
+            verification=Verification(proposals:proposals,logits:rows,features:captured,started:started)
+            let next=rows[0,0]
+            tokens.append(token)
+            currentLogits=next
+            return (next,true)
+        }
+    }
+}
+
+/// Warm serial steps provide the comparison on this model, device and cache.
+/// Stop after a costly zero-acceptance round or two slower rounds.
+struct InklingDraftSpeed {
+    private var total: TimeInterval=0
+    private var samples=0
+    private var slower=0
+    var ready: Bool {samples >= 2}
+    mutating func recordSerial(seconds: TimeInterval) {total += seconds;samples += 1}
+    mutating func shouldStop(seconds: TimeInterval, committed: Int) -> Bool {
+        guard ready else {return false}
+        let cost=seconds/Double(committed)
+        if cost >= (total/Double(samples))*0.9 {
+            slower += 1
+            return committed == 1 || slower >= 2
+        }
+        slower=0
+        return false
     }
 }

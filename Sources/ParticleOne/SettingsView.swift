@@ -66,6 +66,9 @@ struct ParticleOneSettings: View {
                     UpdateSettings(updater:model.updates,busy:model.busy || model.loading)
                     DisclosureGroup("Model details"){
                         if let verified=model.inputVerified {Text(verified ? "Last submitted text: verified unchanged by the model worker." : "Last submitted text did not match the worker acknowledgment.").font(Design.body(10)).foregroundStyle(Design.muted)}
+                        if let status=model.inklingDraftStatus, InklingDraftCheckpoint.supports(model.selectedModelDescriptor) {
+                            Text(status).font(Design.body(10)).foregroundStyle(Design.muted)
+                        }
                         HStack{Text("\(model.contextUsed) / \(model.settings.context) context tokens");Spacer();if let rate=model.rate{Text(String(format:"%.2f tok/s",rate))}}.font(Design.mono(10)).padding(.top,12)
                         Text(model.diagnostics.suffix(20).joined(separator:"\n")).font(Design.mono(9)).foregroundStyle(Design.muted).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading).padding(.top,8)
                         Button("Copy diagnostic log"){NSPasteboard.general.clearContents();NSPasteboard.general.setString(model.diagnostics.joined(separator:"\n"),forType:.string)}.font(Design.body(11))

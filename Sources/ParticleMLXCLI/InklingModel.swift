@@ -104,11 +104,19 @@ private final class InklingVisitCache: KVCache {
     private var keys: MLXArray?
     private var values: MLXArray?
     private var convolution = [MLXArray?](repeating: nil, count: 4)
+    private var verificationStart: Int?
+    private var verificationKeys: MLXArray?
+    private var verificationValues: MLXArray?
+    private var verificationConvolution = [MLXArray?](repeating: nil, count: 4)
     init(window: Int?) { maxSize = window }
 
     func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
         let allKeys = self.keys.map { concatenated([$0, keys], axis: 2) } ?? keys
         let allValues = self.values.map { concatenated([$0, values], axis: 2) } ?? values
+        if verificationStart != nil {
+            verificationKeys = allKeys
+            verificationValues = allValues
+        }
         let size = allKeys.dim(2)
         let start = max(0, size - (maxSize ?? size))
         self.keys = start == 0 ? allKeys : contiguous(allKeys[0..., 0..., start..., 0...])
@@ -120,6 +128,7 @@ private final class InklingVisitCache: KVCache {
     func convolutionInput(_ index: Int, _ x: MLXArray, kernel: Int) -> MLXArray {
         let history = convolution[index] ?? MLXArray.zeros([x.dim(0), kernel-1, x.dim(2)])
         let context = concatenated([history, x], axis: 1)
+        if verificationStart != nil { verificationConvolution[index] = context }
         convolution[index] = contiguous(context[0..., (context.dim(1)-kernel+1)..., 0...])
         return context
     }
@@ -152,6 +161,30 @@ private final class InklingVisitCache: KVCache {
         copy.values = values
         copy.convolution = convolution
         return copy
+    }
+
+    func beginVerification() { verificationStart = offset }
+
+    func finishVerification(keeping count: Int) {
+        guard let start = verificationStart else { return }
+        defer {
+            verificationStart = nil
+            verificationKeys = nil
+            verificationValues = nil
+            verificationConvolution = Array(repeating: nil, count: 4)
+        }
+        guard offset - start > count, let allKeys = verificationKeys, let allValues = verificationValues else { return }
+        let end = allKeys.dim(2) - (offset - start - count)
+        let first = max(0, end - (maxSize ?? end))
+        keys = contiguous(allKeys[0..., 0..., first..<end, 0...])
+        values = contiguous(allValues[0..., 0..., first..<end, 0...])
+        for (index, context) in verificationConvolution.enumerated() {
+            guard let context else { continue }
+            let history = context.dim(1) - (offset - start)
+            convolution[index] = contiguous(context[0..., count..<(count+history), 0...])
+        }
+        offset = start + count
+        eval(state)
     }
 }
 
@@ -467,7 +500,7 @@ private final class InklingText: Module {
         final_input = InklingResidual(c)
         message_input = InklingMessageInput(c)
     }
-    func callAsFunction(_ tokens: MLXArray, caches: [KVCache]) -> MLXArray {
+    func callAsFunction(_ tokens: MLXArray, caches: [KVCache], capture: ((Int, MLXArray) -> Void)? = nil) -> MLXArray {
         var x = embed_norm(embedding(tokens))
         var blocks: [MLXArray] = [], preludeBlocks: [MLXArray] = []
         var prelude: MLXArray?, bank: MLXArray?
@@ -489,9 +522,12 @@ private final class InklingText: Module {
                 let scores = matmul(q, bank.swappedAxes(-1, -2)) * pow(Float(c.hidden), -0.5)
                 messages = matmul(softmax(scores, axis: -1), bank)
             }
+            capture?(visit, x)
             x = layers[index](x, blocks: &blocks, cache: caches[visit] as! InklingVisitCache, messages: messages)
         }
-        return norm(final_input(blocks, x)[.ellipsis, 0, 0...]).asType(x.dtype)
+        let hidden = norm(final_input(blocks, x)[.ellipsis, 0, 0...]).asType(x.dtype)
+        capture?(c.visits.count, hidden)
+        return hidden
     }
 }
 
@@ -529,7 +565,28 @@ final class InklingModel: Module, LLMModel {
     func logits(_ tokens: MLXArray, cache: [KVCache], lastOnly: Bool) -> MLXArray {
         var h = model.language_model(tokens, caches: cache)
         if lastOnly { h = h[0..., (h.dim(1)-1)..., 0...] }
-        let scores = head(h.asType(.float32))
-        return (tanh(scores / c.logitCap) * c.logitCap)[.ellipsis, ..<vocabularySize]
+        return outputLogits(h)
+    }
+    func outputLogits(_ h: MLXArray) -> MLXArray {
+        tanh(draftLogits(h) / c.logitCap) * c.logitCap
+    }
+    func draftLogits(_ h: MLXArray) -> MLXArray { head(h.asType(.float32))[.ellipsis, ..<vocabularySize] }
+    func draftEmbedding(_ tokens: MLXArray) -> MLXArray {
+        let text = model.language_model
+        return text.embed_norm(text.embedding(tokens)).asType(.bfloat16)
+    }
+    func draftEvaluation(_ tokens: MLXArray, cache: [KVCache], lastOnly: Bool) -> (MLXArray, MLXArray) {
+        var features = [MLXArray]()
+        var hidden = model.language_model(tokens, caches: cache) { visit, value in
+            if InklingDFlash.features.contains(visit) { features.append(value.asType(.bfloat16)) }
+        }
+        if lastOnly { hidden = hidden[0..., (hidden.dim(1)-1)..., 0...] }
+        return (outputLogits(hidden), concatenated(features, axis: -1))
+    }
+    func beginVerification(_ cache: [KVCache]) {
+        for visit in cache { (visit as! InklingVisitCache).beginVerification() }
+    }
+    func finishVerification(_ cache: [KVCache], keeping count: Int) {
+        for visit in cache { (visit as! InklingVisitCache).finishVerification(keeping: count) }
     }
 }

@@ -31,6 +31,7 @@ final class DesktopPipeReader: @unchecked Sendable {
     @Published var showSetup=false
     @Published var showModelLibrary=false
     @Published var rate: Double?
+    @Published private(set) var inklingDraftStatus: String?
     @Published var contextUsed=0
     @Published var inputVerified: Bool?
     private var expectedInputFingerprint: String?
@@ -59,6 +60,7 @@ final class DesktopPipeReader: @unchecked Sendable {
     private var currentReply: UUID?
     private var workerSession=UUID()
     private var workerCapabilities: DesktopCapabilities?
+    private var inklingDraftDownload: Task<Void, Never>?
     var settings: OneSettings { state.settings }
     var selected: Conversation? { state.conversations.first{$0.id==state.selected} }
     var filtered: [Conversation] { state.conversations.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) || $0.messages.contains{$0.content.localizedCaseInsensitiveContains(search)} }.sorted{$0.updatedAt>$1.updatedAt} }
@@ -273,9 +275,12 @@ final class DesktopPipeReader: @unchecked Sendable {
         let sibling=Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent(workerName)
         let engine=override.map{URL(fileURLWithPath:$0)} ?? (FileManager.default.isExecutableFile(atPath:bundled.path) ? bundled : sibling ?? bundled)
         guard FileManager.default.isExecutableFile(atPath:engine.path) else { notice="The model engine is missing. Rebuild or reinstall Particle.";return }
-        unloading=false;rate=nil;contextUsed=0;workerCapabilities=nil
+        unloading=false;rate=nil;contextUsed=0;workerCapabilities=nil;inklingDraftStatus=nil
         let process=Process(),stdin=Pipe(),stdout=Pipe(),stderr=Pipe();let session=UUID();workerSession=session
-        process.executableURL=engine;process.arguments=settings.arguments(for:selectedModelDescriptor,systemOverride:currentSystemPrompt);process.standardInput=stdin;process.standardOutput=stdout;process.standardError=stderr
+        let companion = InklingDraftCheckpoint.supports(selectedModelDescriptor) ? InklingDraftCheckpoint.location(in: library.managedRoot) : nil
+        var arguments = settings.arguments(for:selectedModelDescriptor,systemOverride:currentSystemPrompt)
+        if let companion { arguments += ["--inkling-draft", companion.path] }
+        process.executableURL=engine;process.arguments=arguments;process.standardInput=stdin;process.standardOutput=stdout;process.standardError=stderr
         outputReader=DesktopPipeReader { [weak self] data in Task { @MainActor in guard self?.workerSession==session else{return};self?.receive(data) } }
         errorReader=DesktopPipeReader { [weak self] data in Task { @MainActor in guard let self,self.workerSession==session else{return};self.diagnostics.append(String(decoding:data,as:UTF8.self));self.diagnostics=Array(self.diagnostics.suffix(150)) } }
         let reader=outputReader!,logger=errorReader!
@@ -286,8 +291,32 @@ final class DesktopPipeReader: @unchecked Sendable {
             if code != 0 { self.notice="The model stopped. Another Particle session may already be open, or the model disk may be unavailable. Details are in Settings." }
             self.persist()
         } }
-        do { loading=true;status="Waking up \(selectedModelName)…";notice=nil;try process.run();worker=process;input=stdin.fileHandleForWriting }
+        do {
+            loading=true;status="Waking up \(selectedModelName)…";notice=nil;try process.run();worker=process;input=stdin.fileHandleForWriting
+            if let companion { prepareInklingDraft(companion) }
+        }
         catch { loading=false;status="Model offline";notice="The model engine could not start: \(error.localizedDescription)" }
+    }
+    private func prepareInklingDraft(_ companion: URL) {
+        if (try? InklingDraftCheckpoint.validateSize(companion)) != nil {
+            inklingDraftStatus = "DFlash2 companion ready"
+            return
+        }
+        inklingDraftStatus = "Downloading the DFlash2 companion (about 1 GB)"
+        guard inklingDraftDownload == nil else { return }
+        inklingDraftDownload = Task { [weak self] in
+            defer { self?.inklingDraftDownload = nil }
+            do {
+                try await InklingDraftCheckpoint.install(at: companion)
+                guard let self, InklingDraftCheckpoint.supports(self.selectedModelDescriptor) else { return }
+                self.inklingDraftStatus = "DFlash2 companion ready"
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, InklingDraftCheckpoint.supports(self.selectedModelDescriptor) else { return }
+                self.inklingDraftStatus = "DFlash2 companion unavailable. " + error.localizedDescription
+            }
+        }
     }
     func sendCommand(_ command: DesktopCommand) {
         do { guard let input else {return};try input.write(contentsOf:command.line()) }
@@ -312,9 +341,10 @@ final class DesktopPipeReader: @unchecked Sendable {
     func unload() {
         guard let process=worker else{return};unloading=true;sendCommand(DesktopCommand("quit"));if busy || loading {process.interrupt()};connected=false;loading=true;status="Unloading model…"
     }
-    func shutdown() { code.cancelForShutdown();expertReloadTask?.cancel();installer.pause();pauseNativeLibraryInstall();connected=false;loading=true;status="Closing safely…";if busy && !code.active {editReply{$0.finish="cancelled"}};persist();if let process=worker {sendCommand(DesktopCommand("quit"));process.interrupt()} }
+    func shutdown() { code.cancelForShutdown();expertReloadTask?.cancel();inklingDraftDownload?.cancel();installer.pause();pauseNativeLibraryInstall();connected=false;loading=true;status="Closing safely…";if busy && !code.active {editReply{$0.finish="cancelled"}};persist();if let process=worker {sendCommand(DesktopCommand("quit"));process.interrupt()} }
     func shutdownWorker() -> Process? {let process=worker ?? nativeLibraryProcess;shutdown();return process}
     func finishShutdown() async {
+        await inklingDraftDownload?.value
         let processes=[worker,nativeLibraryProcess].compactMap{$0}
         // The optimizer first stops its own inference child; allow that cleanup
         // to finish before terminating its parent or relaunching an update.
@@ -357,12 +387,23 @@ final class DesktopPipeReader: @unchecked Sendable {
         case "text":status="Writing a response…";if let text=event["text"] as? String {editReply{$0.content+=text}}
         case "turn":
             busy=false;status="Ready when you are"
-            let steps=event["decode_steps"] as? Double ?? 0,seconds=event["decode_seconds"] as? Double ?? 0
-            rate=steps>0 && seconds>0 ? steps/seconds : nil;contextUsed=event["context_used"] as? Int ?? 0
+            let seconds=event["decode_seconds"] as? Double ?? 0
+            let decoded=event["decode_tokens"] as? Int
+            if let draftStatus = event["draft_status"] as? String, !draftStatus.isEmpty {
+                let proposed = event["draft_proposed"] as? Int ?? 0
+                let accepted = event["draft_accepted"] as? Int ?? 0
+                let count = proposed > 0 ? "DFlash2 accepted \(accepted) of \(proposed) proposals" : "DFlash2 companion ready"
+                if draftStatus == "ready" { inklingDraftStatus = count }
+                else if draftStatus != "the companion download is pending" {
+                    inklingDraftStatus = proposed > 0 ? count + ". Serial decode resumed because " + draftStatus + "." : "Serial decode because " + draftStatus + "."
+                }
+            }
+            contextUsed=event["context_used"] as? Int ?? 0
             let metrics:ResponseMetrics?
             if let tokens=event["tokens"] as? Int,let forwards=event["decode_steps"] as? Int {
-                metrics=ResponseMetrics(outputTokens:tokens,decodeSteps:forwards,decodeSeconds:seconds,contextTokens:event["context_used"] as? Int,contextLimit:settings.context)
+                metrics=ResponseMetrics(outputTokens:tokens,decodeSteps:forwards,decodeSeconds:seconds,contextTokens:event["context_used"] as? Int,contextLimit:settings.context,decodeTokens:decoded)
             }else{metrics=nil}
+            rate=metrics?.tokensPerSecond
             editReply {if let text=event["text"] as? String{$0.content=text};$0.complete = !["reasoning_limit","unicode_boundary","cancelled","error"].contains(event["finish"] as? String ?? "");$0.finish=event["finish"] as? String;$0.metrics=metrics};persist()
         case "cancelled":contextUsed=0;editReply{$0.finish="cancelled"};busy=false;status="Stopped";persist()
         case "error":editReply{$0.finish="error"};notice=event["message"] as? String ?? "The model needs attention.";busy=false;persist()

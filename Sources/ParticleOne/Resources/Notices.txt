@@ -6,4 +6,6 @@ The application builds on TurboFieldfare, Swift Transformers, SwiftMath, Sparkle
 
 The Inkling 2 text adapter follows the MLX-VLM Inkling 2 implementation, Copyright 2026 The HuggingFace Team, under the Apache License 2.0. The separately downloaded checkpoint is hermitdave's Apache-2.0 RCO quantization of Thinking Machines Lab's Inkling 2 Mini.
 
+Inkling's optional DFlash2 companion uses Inco AI's Apache-2.0 Inkling-2-Mini-DFlash2 checkpoint. Particle converts the draft's projections to MLX affine in memory. Source and license: https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/tree/4f9088ea66c21f2b99ed657d1941c306b03e84d2 .
+
 Public web tools use Exa's hosted MCP service and Jina Reader as a public-page fallback. Queries and URLs leave the Mac only after approval; inference and saved chats remain local. External service availability and limits are controlled by its provider.

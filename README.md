@@ -16,8 +16,10 @@ The SwiftUI app uses a green, grain-textured ParticleDesign interface with PT Se
 - [Building from source](docs/BUILDING_PARTICLE.md)
 - [Model library, lossless conversion and adapter status](docs/MODEL_LIBRARY.md)
 
-Particle 0.6.2 adds **Inkling 2 Mini (RCO 3.5 bpw)** to Chat with native
-mixed-precision weights and streamed expert paging. The curated library has
+Particle 0.6.3 automatically tries **DFlash2 speculative decoding** for the pinned
+**Inkling 2 Mini (RCO 3.5 bpw)** model. Inkling verifies each proposal and
+uses serial decoding when the companion is unavailable or verification is too
+costly. The curated library has
 **Sarvam 30B as Default**, eleven other main models, and three **Fast** models.
 The library verifies `.particle` conversions and offers per-model runtime
 profiles. [Model library and supported sources](docs/MODEL_LIBRARY.md)

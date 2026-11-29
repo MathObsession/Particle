@@ -65,7 +65,7 @@ The updater-enabled build uses one stable app at `~/Applications/Particle.app`. 
 
 ## Current release
 
-**Particle 0.6.2** adds Inkling 2 Mini (RCO 3.5 bpw) for text Chat. Open Models to find the pinned checkpoint, with Instant and Thinking modes and native mixed-precision expert streaming. Sarvam 30B remains the default for Chat and Code. [Model library](../MODEL_LIBRARY.md)
+**Particle 0.6.3** automatically checks for the DFlash2 companion when you load Inkling 2 Mini (RCO 3.5 bpw) in Chat. The companion downloads in the background if needed. Settings → Model details shows draft acceptance and serial fallback. Sarvam 30B remains the default for Chat and Code. [Model library](../MODEL_LIBRARY.md#inkling-dflash2-speculative-decoding)
 
 ### Earlier releases
 

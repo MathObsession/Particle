@@ -45,6 +45,18 @@ Inkling 2 Mini uses a native text graph with 48 layer visits, bounded expert pag
 
 Inkling support in Particle covers text Chat, including Instant and Thinking. Indexed vision tensors are preserved in the pack’s source-only archive. The separately published DSpark/MTP sidecar, image input, quantized KV and Code tools are outside this adapter. Publisher memory and throughput figures use a different runtime and machine. [Pinned model card](https://huggingface.co/hermitdave/Inkling-2-Mini-MLX-RCO-3.5bpw/tree/ed3f35e6a047ae43e16ee09657102db56938363e)
 
+### Inkling DFlash2 speculative decoding
+
+Starting in Particle 0.6.3, loading the pinned Inkling model in Chat automatically checks for the DFlash2 companion. Particle uses the existing verified checkpoint or downloads approximately 990 MB to its managed Models folder in the background. Chat can start during the download. The worker checks again at the start of the next reply. Settings → Model details shows draft acceptance or the reason for serial decoding.
+
+Particle downloads Inco AI’s original BF16 checkpoint and verifies its pinned SHA-256. It converts the draft’s main projections to 4-bit MLX affine in memory and shares Inkling’s normalized token embeddings and output head. The r0b0tlab derivative is a re-encoding of the same trained draft for EXL3 runtimes. [Inco AI checkpoint](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/tree/4f9088ea66c21f2b99ed657d1941c306b03e84d2) · [r0b0tlab model card](https://huggingface.co/r0b0tlab/Inkling-2-Mini-DFlash2-EXL3-4.00bpw-SAGE-REXL3)
+
+As in llama.cpp’s DFlash2 path, the draft proposes a block from the committed target features and selects a path through the candidate tokens. Inkling evaluates the anchor and proposals together. Particle uses the existing target sampler at every position and keeps the matching prefix. It rolls back both attention and short-convolution state at the first mismatch. The draft uses a bounded 2047-token target-feature window. The verifier tries one proposal at a time on 8 GB Macs and up to two on larger Macs. [llama.cpp implementation](https://github.com/ggml-org/llama.cpp/blob/db1165480c214ae0634bb6ad8a6ddc3783f6022b/docs/speculative.md#dflash2-draft-dflash2) · [MLX-VLM reference](https://github.com/Blaizzy/mlx-vlm/blob/e8035ae3b9740d5e3fc6cb0de4894132d60c8682/mlx_vlm/speculative/drafters/dflash2/dflash2.py)
+
+Saved context, routing and expert-cache settings carry through to the worker. It first times serial decoding and falls back if memory headroom or measured verification latency make drafting unsuitable. The process-footprint check is a soft limit. CLI runs can opt in with `--inkling-draft /path/to/Inkling-2-Mini-DFlash2.safetensors`.
+
+In one 25-output-token greedy pilot on an 8 GB M2 Air, serial decoding measured 0.77 tokens/s and 2.59 GB peak process footprint. Automatic drafting measured 0.85 tokens/s and 2.99 GB, matched the serial reply byte for byte, and accepted both proposals before the speed guard returned to serial. This short run does not establish a sustained speedup.
+
 ## Existing installations
 
 The original Sarvam backend and pinned, verified v1 pack are restored as Default. Churo Chat and Churo Code retain their existing prompts, formatting, expert settings and worker. Existing Sarvam paths register in place without copying weights. Chronos, Mixtral and other models outside the collection remain unavailable for selection. Their files, registry entries and conversations are retained; Installed explains the change and still allows removal. First launch opens the curated library instead of automatically downloading Sarvam. No old model files or chats are deleted during the catalog change.

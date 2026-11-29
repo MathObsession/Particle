@@ -72,6 +72,11 @@ HuggingFace Team. The pinned checkpoint is hermitdave's RCO quantization of
 Thinking Machines Lab's Inkling 2 Mini and has an Apache-2.0 model card.
 [Reference implementation](https://github.com/Blaizzy/mlx-vlm/blob/e8035ae3b9740d5e3fc6cb0de4894132d60c8682/mlx_vlm/models/inkling2/language.py) · [Model card](https://huggingface.co/hermitdave/Inkling-2-Mini-MLX-RCO-3.5bpw/tree/ed3f35e6a047ae43e16ee09657102db56938363e)
 
+The experimental Inkling draft uses Inco AI's Apache-2.0 DFlash2 checkpoint.
+The Swift implementation follows Inco AI's draft specification and the
+MLX-VLM DFlash2 reference. The worker quantizes its main projections in memory.
+[Pinned draft](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/tree/4f9088ea66c21f2b99ed657d1941c306b03e84d2) · [MLX-VLM reference](https://github.com/Blaizzy/mlx-vlm/blob/e8035ae3b9740d5e3fc6cb0de4894132d60c8682/mlx_vlm/speculative/drafters/dflash2/dflash2.py)
+
 ## Particle GGML K-quant compatibility
 
 The Q4_K, Q5_K, and Q6_K block decoding in Particle’s Metal kernels and independent CPU validation follows ggml-org/llama.cpp’s MIT-licensed `ggml/src/ggml-quants.c` and `ggml/src/ggml-common.h`. Copyright (c) 2023–2026 The ggml authors. The MIT permission notice is preserved in `docs/licenses/GGML-MIT.txt`. Particle does not embed or invoke the llama.cpp inference engine.

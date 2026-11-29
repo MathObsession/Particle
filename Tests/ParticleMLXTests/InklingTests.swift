@@ -9,6 +9,18 @@ import Testing
 private final class InklingTestBundleAnchor: NSObject {}
 
 @Suite("Inkling 2", .serialized) @MainActor struct InklingTests {
+    @Test func draftBacksOffWhenVerificationIsSlower() {
+        var policy=InklingDraftSpeed()
+        #expect(!policy.ready)
+        policy.recordSerial(seconds:1)
+        policy.recordSerial(seconds:1)
+        #expect(policy.ready)
+        let good=policy.shouldStop(seconds:1.4,committed:2)
+        let slow=policy.shouldStop(seconds:1.4,committed:1)
+        #expect(!good)
+        #expect(slow)
+    }
+
     @Test func textFramingKeepsAnalysisAndToolsPrivate() throws {
         let controls = [
             "<|message_user|>": 100, "<|message_model|>": 101, "<|message_system|>": 102,
@@ -116,5 +128,17 @@ private final class InklingTestBundleAnchor: NSObject {}
         #expect(try streamed.rewindForPrompt(ids) == 3)
         let restored = try streamed.evaluate(Array(ids.dropFirst(3)))
         #expect(abs(actual - restored).max().item(Float.self) < 0.025)
+
+        let verificationCache=try resident.newCache(parameters:nil)
+        func tokens(_ values: [Int]) -> MLXArray {MLXArray(values.map(Int32.init)).expandedDimensions(axis:0)}
+        let prefix=resident(tokens(Array(ids.prefix(3))),cache:verificationCache)
+        eval([prefix]+verificationCache.flatMap{$0.state})
+        resident.beginVerification(verificationCache)
+        let trial=resident(tokens([ids[3],17,18]),cache:verificationCache)
+        eval([trial]+verificationCache.flatMap{$0.state})
+        resident.finishVerification(verificationCache,keeping:1)
+        #expect(verificationCache.allSatisfy{$0.offset == 4})
+        let afterReject=resident(tokens(Array(ids.dropFirst(4))),cache:verificationCache)[0,-1]
+        #expect(abs(expected-afterReject).max().item(Float.self) < 0.025)
     }
 }
