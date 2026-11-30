@@ -35,4 +35,13 @@ Build `20261130044556` passed the isolated desktop model-library smoke check. It
 
 The 8,975,863,424-byte ISTA-DASLab IQ2_S GGUF uses multiple quantization types across layers. Its routed expert weights average 2,355,264 bytes per expert, down 32.5% from the current 3,489,792-byte packed allocation. A bounded probe of 24 expert allocations across six physical layers read 57.6 MiB from the compact layout and 79.9 MiB from the current pack. Median read-and-hash times were 10.9 ms and 18.9 ms respectively. The files had different filesystem cache histories. At the same miss mix, the smaller allocations project about 129 MiB per decode token. The publisher reports 94.3% of the base model’s mean score on AIME25, GPQA-Diamond and LiveCodeBench v6. [Pinned GGUF and results](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/tree/f0da1097633dd7c2f5733e4077cff861be122245)
 
+The complete GGUF passed its published SHA-256 and ran with the same user prompt on llama.cpp `b12855` (`9a278b02b`) using native eight-expert routing. The first run used `--n-gpu-layers 99 --cpu-moe -c 4096` and stopped before generation when macOS reported 10% free memory. A CPU-only retry exited zero after 32 output tokens at 1.91 tokens/s with a 3.45 GiB maximum resident set. Its output remained in the model’s thinking segment. The result establishes that the full file runs on the Mac, and leaves the quality of three-expert routing and throughput in Particle’s streaming engine unevaluated. [llama.cpp build](https://github.com/ggml-org/llama.cpp/releases/tag/b12855)
+
+```sh
+llama-cli -m "$COMPACT_GGUF" --prompt "$PROMPT" --temp 0 -n 32 -c 1024 \
+  -b 32 -ub 32 --load-mode mmap --no-warmup --fit off --n-gpu-layers 0 \
+  --single-turn --simple-io --reasoning-effort none --perf --no-display-prompt \
+  --offline --device none --verbosity 3
+```
+
 DSpark and DFlash2 comparisons follow the 5 tokens/s serial milestone. The published DFlash2 figures use seven proposals on an NVIDIA H200. TurboFieldfare's M2 figures use a different model, with Gemma-specific expert kernels and a 527–665-token measured output range. [DFlash2 evaluation](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2#evaluation) · [TurboFieldfare benchmarks](https://github.com/drumih/turbo-fieldfare/blob/f24e598528b19331eca79d79e7c5150832362bb7/docs/BENCHMARKS.md)
