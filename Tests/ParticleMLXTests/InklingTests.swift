@@ -9,6 +9,11 @@ import Testing
 private final class InklingTestBundleAnchor: NSObject {}
 
 @Suite("Inkling 2", .serialized) @MainActor struct InklingTests {
+    @Test func adjacentExpertReadsStayWithinOneIOChunk() {
+        let bytes = 3_489_792
+        #expect(GraphExpertStore.readRanges([0, 1, 2, 5, 6, 127], expertBytes: bytes) == [0..<2, 2..<3, 5..<7, 127..<128])
+        #expect(GraphExpertStore.readRanges([], expertBytes: bytes).isEmpty)
+    }
     @Test func draftBacksOffWhenVerificationIsSlower() {
         var policy=InklingDraftSpeed()
         #expect(!policy.ready)
@@ -120,6 +125,16 @@ private final class InklingTestBundleAnchor: NSObject {}
         #expect(expected.shape == [60])
         #expect(abs(expected - actual).max().item(Float.self) < 0.025)
         #expect(streamed.expertReadBytes > 0)
+        let reader = streamed.reader
+        var pair = try reader.expert(layer: 0, expert: 0)
+        pair.append(try reader.expert(layer: 0, expert: 1))
+        #expect(try reader.expertRun(layer: 0, experts: 0..<2) == pair)
+        #expect(throws: ModelLibraryError.self) { _ = try reader.expertRun(layer: 0, experts: 3..<5) }
+
+        try streamed.reset()
+        _ = try streamed.evaluate(Array(ids.dropLast()))
+        let single = try streamed.evaluate([ids.last!])
+        #expect(abs(expected - single).max().item(Float.self) < 0.025)
 
         try streamed.reset()
         _ = try streamed.evaluate(Array(ids.prefix(3)))

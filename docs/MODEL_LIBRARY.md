@@ -45,6 +45,10 @@ Inkling 2 Mini uses a native text graph with 48 layer visits, bounded expert pag
 
 Inkling support in Particle covers text Chat, including Instant and Thinking. Indexed vision tensors are preserved in the pack’s source-only archive. The separately published DSpark/MTP sidecar, image input, quantized KV and Code tools are outside this adapter. Publisher memory and throughput figures use a different runtime and machine. [Pinned model card](https://huggingface.co/hermitdave/Inkling-2-Mini-MLX-RCO-3.5bpw/tree/ed3f35e6a047ae43e16ee09657102db56938363e)
 
+Particle 0.6.3.1 uses one routed expert binding per Inkling layer visit for the gate/up and down projections. During decode and speculative verification, selected loop experts stay in RAM across repeat visits while cache slots are available. Expert buffers remain within the configured cache budget. Adjacent missing experts share a read of up to 8 MiB, with a SHA-256 check for each expert. Read concurrency adapts to recent expert reads per token, cache hit rate, and allocator headroom. Memory pressure reduces cache capacity and serializes new reads.
+
+Metal kernels fuse the gated expert activation and advance the four-tap convolution history on single-token decode. Inkling's looped transformer carries separate state per layer visit. The decode kernel advances that state from the preceding three entries and the current token. Multi-token verification retains the existing rollback-capable convolution path.
+
 ### Inkling DFlash2 speculative decoding
 
 Starting in Particle 0.6.3, loading the pinned Inkling model in Chat automatically checks for the DFlash2 companion. Particle uses the existing verified checkpoint or downloads approximately 990 MB to its managed Models folder in the background. Chat can start during the download. The worker checks again at the start of the next reply. Settings → Model details shows draft acceptance or the reason for serial decoding.

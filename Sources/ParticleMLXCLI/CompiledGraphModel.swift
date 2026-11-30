@@ -68,9 +68,12 @@ extension ChronosModel:ParticleStreamedModel {}
         guard type == plan.modelType,await ParticleGraphFactory.contains(type) else {throw ModelLibraryError.incompatible("The graph backend is unavailable in this engine version.")}
         MLX.compile(enable:false)
         model=try await ParticleGraphFactory.create(runtime,type:type)
-        if model is InklingModel {rowLimit=min(rowLimit,16)}
+        if let inkling = model as? InklingModel {
+            rowLimit = min(rowLimit, 16)
+            inkling.useDecodeKernels = true
+        }
         let boundedReaders=min(readWorkers,max(1,Int(min(memory/16,Int64(512*1024*1024))/maximum)))
-        store=GraphExpertStore(reader:reader,slots:slots,readWorkers:boundedReaders);store.cancellation={cancellation?.isCancelled ?? false}
+        store=GraphExpertStore(reader:reader,slots:slots,readWorkers:boundedReaders,loopBanks:(model as? InklingModel)?.c.core);store.cancellation={cancellation?.isCancelled ?? false}
         let modules=Dictionary(uniqueKeysWithValues:model.namedModules())
         var replacements=[(String,Module)]()
         for projection in plan.projections {
@@ -115,7 +118,10 @@ extension ChronosModel:ParticleStreamedModel {}
         try InklingDraftCheckpoint.validateSize(path)
         draftSource=path
     }
-    func setReference(_ enabled:Bool) {store.reference=enabled}
+    func setReference(_ enabled:Bool) {
+        store.reference=enabled
+        (model as? InklingModel)?.setDecodeKernels(!enabled,cache:cache + Array(checkpoint.values))
+    }
     func setGatheredExecution(_ enabled:Bool) {}
     func saveCheckpoint() {
         trimmed=Set(cache.indices.filter{cache[$0].isTrimmable})
@@ -145,6 +151,7 @@ extension ChronosModel:ParticleStreamedModel {}
             var last:MLXArray?;for start in stride(from:0,to:input.count,by:rowLimit) {last=try evaluate(Array(input[start..<min(input.count,start+rowLimit)]))};return last!
         }
         return try autoreleasepool {
+            store.beginForward(rows:input.count)
             defer{store.clearLeases()}
             let ids=MLXArray(input.map(Int32.init)).expandedDimensions(axis:0)
             let output: MLXArray
@@ -251,6 +258,7 @@ extension ChronosModel:ParticleStreamedModel {}
             let proposals=draft.propose(anchor:token,count:min(maxProposals,remaining-1),position:tokens.count,model:inkling)
             draftProposals += proposals.count
             let block=MLXArray(([token]+proposals).map(Int32.init)).expandedDimensions(axis:0)
+            store.beginForward(rows:block.dim(1))
             inkling.beginVerification(cache)
             let (rows,captured)=inkling.draftEvaluation(block,cache:cache,lastOnly:false)
             eval([rows,captured]+cache.flatMap{$0.state})

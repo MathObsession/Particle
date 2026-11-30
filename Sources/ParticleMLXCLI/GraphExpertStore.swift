@@ -19,6 +19,20 @@ final class GraphExpertStore {
     let plan:ParticleGraphPlan
     let slots:Int
     let readWorkers:Int
+    private let records: [Int: [ParticleV2Tensor]]
+    private let pressure: ModelMemoryPressure?
+    private let loopBanks: Range<Int>?
+    private var loopPins = [Int: Set<Int>]()
+    private var recentlyReadMiB: Double?
+    private var turnReads: Int64 = 0
+    private var turnAccesses = 0
+    private var turnHits = 0
+    private var recentHitRate = 0.0
+    private var forwardRows = 0
+    private var parallelReads = 1
+    private(set) var loopHits = 0
+    private(set) var combinedReads = 0
+    private var pressureLevel = ModelMemoryPressure.Level.normal
     private let readQueue=DispatchQueue(label:"app.particle.graph-demand-reads",qos:.userInitiated,attributes:.concurrent)
     private var pending=[String:GraphReadTicket]()
     private var accesses=0
@@ -28,8 +42,91 @@ final class GraphExpertStore {
     var readBytes:Int64=0
     var hits=0
     private var entries=[Int:[Int:Entry]](),frequency=[Int:[Int:Int]](),leases=[Int:Lease]()
-    init(reader:ParticleV2Reader,slots:Int,readWorkers:Int) {self.reader=reader;plan=reader.manifest.model.graph!;self.slots=slots;self.readWorkers=readWorkers}
+    init(reader:ParticleV2Reader,slots:Int,readWorkers:Int,loopBanks:Range<Int>?=nil) {
+        self.reader=reader
+        plan=reader.manifest.model.graph!
+        self.slots=slots
+        self.readWorkers=readWorkers
+        self.loopBanks=loopBanks
+        records=Dictionary(grouping:reader.manifest.tensors.filter{$0.layer != nil},by:{$0.layer!})
+        pressure=plan.modelType == "inkling2_loop" ? ModelMemoryPressure() : nil
+    }
+    var memoryUnderPressure: Bool { pressure.map { $0.level != .normal } ?? false }
+    private var effectiveSlots: Int {
+        switch pressureLevel {
+        case .normal: slots
+        case .warning: max(1, slots / 4)
+        case .critical: 0
+        }
+    }
+    private func evict(bank: Int, keeping count: Int) {
+        while (entries[bank]?.count ?? 0) > count,
+              let victim = entries[bank]?.keys.min(by: { (frequency[bank]?[$0] ?? 0) < (frequency[bank]?[$1] ?? 0) }) {
+            entries[bank]?[victim] = nil
+            frequency[bank]?[victim] = nil
+        }
+    }
+    func beginForward(rows: Int) {
+        guard loopBanks != nil else { return }
+        forwardRows = rows
+        turnReads = readBytes
+        turnAccesses = accesses
+        turnHits = hits
+        let limit = min(Memory.memoryLimit, Int(ProcessInfo.processInfo.physicalMemory / 2))
+        let hasHeadroom = Memory.activeMemory < limit - min(limit, 384 * 1024 * 1024)
+        let busy = (recentlyReadMiB ?? 128) >= 64 && recentHitRate < 0.8
+        parallelReads = hasHeadroom && (rows > 2 || busy) ? readWorkers : 1
+    }
+
+    private func endForward() {
+        if forwardRows == 1 {
+            let bytes = Double(readBytes - turnReads) / 1_048_576
+            recentlyReadMiB = recentlyReadMiB.map { $0 * 0.75 + bytes * 0.25 } ?? bytes
+            let rate = Double(hits - turnHits) / Double(max(1, accesses - turnAccesses))
+            recentHitRate = recentHitRate * 0.75 + rate * 0.25
+        }
+        forwardRows = 0
+        loopPins.removeAll(keepingCapacity: true)
+    }
+
+    private func cache(_ entry: Entry, bank: Int, expert: Int) {
+        let capacity = effectiveSlots
+        guard capacity > 0 else { return }
+        if entries[bank, default: [:]].count >= capacity {
+            let pinned = loopPins[bank] ?? []
+            guard let victim = entries[bank]?.keys.filter({ !pinned.contains($0) }).min(by: {
+                let lhs = frequency[bank]?[$0] ?? 0, rhs = frequency[bank]?[$1] ?? 0
+                return lhs == rhs ? $0 < $1 : lhs < rhs
+            }) else { return }
+            entries[bank]?[victim] = nil
+            frequency[bank]?[victim] = nil
+        }
+        entries[bank,default:[:]][expert] = entry
+        frequency[bank,default:[:]][expert] = 1
+    }
+
+    private func makeEntry(bank: Int, data: Data) throws -> Entry {
+        var arrays = [String: MLXArray]()
+        for record in records[bank] ?? [] {
+            let start = data.startIndex + Int(record.offset)
+            let bytes = data[start..<(start + Int(record.bytes))]
+            arrays[record.name] = MLXArray(bytes, Array(record.shape.dropFirst()), dtype: try ExpertStore.dtype(record.dtype))
+        }
+        return Entry(arrays: arrays)
+    }
+    private func refreshPressure() throws {
+        if let level=pressure?.level, level != pressureLevel {
+            pressureLevel=level
+            if level != .normal {
+                loopPins.removeAll(keepingCapacity: true)
+                for bank in Array(entries.keys) { evict(bank:bank,keeping:effectiveSlots) }
+                Memory.clearCache()
+            }
+        }
+        if pressureLevel == .critical { throw ModelLibraryError.memoryPressure }
+    }
     private func prefetch(bank:Int,selected:[Int]) {
+        guard pressureLevel == .normal else { return }
         for expert in selected where pending.count < readWorkers && entries[bank]?[expert] == nil {
             let key="\(bank):\(expert)";if pending[key] != nil {continue}
             let ticket=GraphReadTicket(),reader=reader,cancelled=cancellation;pending[key]=ticket
@@ -42,21 +139,100 @@ final class GraphExpertStore {
         if accesses.isMultiple(of:256) {for bank in frequency.keys {for expert in frequency[bank]!.keys {frequency[bank]![expert]=max(1,frequency[bank]![expert]!/2)}}}
         if let cached=entries[bank]?[expert] {frequency[bank,default:[:]][expert,default:0] += 1;hits += 1;return cached}
         let data=try pending.removeValue(forKey:"\(bank):\(expert)")?.wait() ?? reader.expert(layer:bank,expert:expert,cancelled:cancellation);readBytes += Int64(data.count)
-        var arrays=[String:MLXArray]()
-        for record in reader.manifest.tensors where record.layer == bank {
-            let bytes=data.subdata(in:Int(record.offset)..<Int(record.offset+record.bytes))
-            arrays[record.name]=MLXArray(bytes,Array(record.shape.dropFirst()),dtype:try ExpertStore.dtype(record.dtype))
+        let entry=try makeEntry(bank:bank,data:data)
+        if effectiveSlots > 0 {
+            evict(bank:bank,keeping:effectiveSlots-1)
+            entries[bank,default:[:]][expert]=entry
+            frequency[bank,default:[:]][expert]=1
         }
-        let entry=Entry(arrays:arrays)
-        if entries[bank,default:[:]].count >= slots,let victim=entries[bank]?.keys.min(by:{(frequency[bank]?[$0] ?? 0) < (frequency[bank]?[$1] ?? 0)}) {entries[bank]?[victim]=nil;frequency[bank]?[victim]=nil}
-        entries[bank,default:[:]][expert]=entry;frequency[bank,default:[:]][expert]=1
         return entry
+    }
+
+    func projectInkling(_ input: MLXArray, indices: MLXArray, gate: ParticleGraphPlan.Projection,
+                        down: ParticleGraphPlan.Projection, activation: (MLXArray) -> MLXArray) throws -> MLXArray {
+        if cancellation() { throw CancellationError() }
+        try refreshPressure()
+        let bank = gate.bank
+        let routes = indices.asType(.int32).asArray(Int32.self).map(Int.init)
+        let selected = Array(Set(routes)).sorted()
+        guard !selected.isEmpty, selected.allSatisfy({ (0..<gate.experts).contains($0) }),
+              let stride = records[bank]?.first?.expertStride else {
+            throw ModelLibraryError.invalid("The Inkling router selected an invalid expert.")
+        }
+        let budget = min(Int64(2_147_483_648), Int64(ProcessInfo.processInfo.physicalMemory) / 4)
+        guard Int64(selected.count) * stride * 2 <= budget else {
+            throw ModelLibraryError.invalid("Inkling expert selections exceed the staging budget.")
+        }
+        let pin = pressureLevel == .normal && forwardRows <= 2 && loopBanks?.contains(bank) == true
+        var fetched = [Int: Entry]()
+        for expert in selected {
+            guard let entry = entries[bank]?[expert] else { continue }
+            fetched[expert] = entry
+            frequency[bank, default: [:]][expert, default: 0] += 1
+            hits += 1
+            if pin {
+                if loopPins[bank, default: []].contains(expert) { loopHits += 1 }
+                loopPins[bank, default: []].insert(expert)
+            }
+        }
+        accesses += selected.count
+        if accesses / 256 != (accesses - selected.count) / 256 {
+            for key in Array(frequency.keys) {
+                frequency[key] = frequency[key]?.mapValues { max(1, $0 / 2) }
+            }
+        }
+        let misses = selected.filter { fetched[$0] == nil }
+        let ranges = Self.readRanges(misses, expertBytes: Int(stride))
+        let width = pressureLevel == .normal ? parallelReads : 1
+        for start in Swift.stride(from: 0, to: ranges.count, by: width) {
+            let batch = ranges[start..<min(start + width, ranges.count)]
+            let tickets: [GraphReadTicket] = batch.count > 1 ? batch.map { range in
+                let ticket = GraphReadTicket(), reader = reader, cancelled = cancellation
+                readQueue.async { ticket.finish(Result { try reader.expertRun(layer: bank, experts: range, cancelled: cancelled) }) }
+                return ticket
+            } : []
+            // Drain all reads before allowing cancellation or propagating a failed checksum.
+            defer { for ticket in tickets { _ = try? ticket.wait() } }
+            for (index, range) in batch.enumerated() {
+                let data = try tickets.isEmpty ? reader.expertRun(layer: bank, experts: range, cancelled: cancellation) : tickets[index].wait()
+                readBytes += Int64(data.count)
+                if range.count > 1 { combinedReads += 1 }
+                for (offset, expert) in range.enumerated() {
+                    let size = Int(stride), begin = offset * size
+                    let entry = try makeEntry(bank: bank, data: data[begin..<(begin + size)])
+                    fetched[expert] = entry
+                    cache(entry, bank: bank, expert: expert)
+                    if pin, entries[bank]?[expert] != nil { loopPins[bank, default: []].insert(expert) }
+                }
+            }
+        }
+        let mapping = Dictionary(uniqueKeysWithValues: selected.enumerated().map { ($0.element, UInt32($0.offset)) })
+        let compact = MLXArray(routes.map { mapping[$0]! }).reshaped(indices.shape)
+        let middle = try multiply(input, indices: compact, projection: gate, selected: selected, entries: fetched, budget: budget)
+        let result = try multiply(activation(middle), indices: compact, projection: down, selected: selected, entries: fetched, budget: budget)
+        eval(result)
+        return result
+    }
+
+    static func readRanges(_ experts: [Int], expertBytes: Int) -> [Range<Int>] {
+        var ranges = [Range<Int>]()
+        for expert in experts {
+            if let last = ranges.last, last.upperBound == expert, (last.count + 1) * expertBytes <= 8 * 1024 * 1024 {
+                ranges[ranges.count - 1] = last.lowerBound..<(expert + 1)
+            } else {
+                ranges.append(expert..<(expert + 1))
+            }
+        }
+        return ranges
     }
     func project(_ x:MLXArray,indices:MLXArray,projection p:ParticleGraphPlan.Projection,sorted:Bool) throws -> MLXArray {
         if cancellation() {throw CancellationError()}
+        try refreshPressure()
         let routes=indices.asType(.int32).asArray(Int32.self).map(Int.init),selected=Array(Set(routes)).sorted()
         guard !selected.isEmpty,selected.allSatisfy({(0..<p.experts).contains($0)}) else {throw ModelLibraryError.invalid("The graph router selected an out-of-range expert.")}
-        let stride=reader.manifest.tensors.first(where:{$0.layer == p.bank})!.expertStride!
+        guard let stride=records[p.bank]?.first?.expertStride else {
+            throw ModelLibraryError.invalid("The compiled expert bank has no stride.")
+        }
         let bytes=Int64(selected.count)*stride
         let budget=min(Int64(2_147_483_648),Int64(ProcessInfo.processInfo.physicalMemory)/4)
         guard bytes*2 <= budget else {throw ModelLibraryError.invalid("The graph's selected expert set exceeds its staging budget. Reduce the prompt chunk or active experts.")}
@@ -73,8 +249,19 @@ final class GraphExpertStore {
         let mapping=Dictionary(uniqueKeysWithValues:selected.enumerated().map{($0.element,UInt32($0.offset))})
         let compact=MLXArray(routes.map{mapping[$0]!}).reshaped(indices.shape)
         let selectedIndices=reference ? indices : compact
+        let sortedKernel=sorted && indices.size/max(1,p.experts) >= 4
+        let result = try multiply(x, indices: selectedIndices, projection: p, selected: selected, entries: held.entries, budget: budget, sorted: sortedKernel)
+        eval(result)
+        leases[p.bank]?.consumed.insert(p.path)
+        let paths=Set(plan.projections.filter{$0.bank == p.bank}.map(\.path))
+        if leases[p.bank]?.consumed == paths {leases[p.bank]=nil}
+        return result
+    }
+
+    private func multiply(_ x: MLXArray, indices: MLXArray, projection p: ParticleGraphPlan.Projection,
+                          selected: [Int], entries: [Int: Entry], budget: Int64, sorted: Bool = false) throws -> MLXArray {
         func bank(_ suffix:String) throws -> MLXArray {
-            let arrays=try selected.map{expert -> MLXArray in guard let array=held.entries[expert]?.arrays[p.path+suffix] else {throw ModelLibraryError.invalid("A compiled expert tensor is missing.")};return array}
+            let arrays=try selected.map{expert -> MLXArray in guard let array=entries[expert]?.arrays[p.path+suffix] else {throw ModelLibraryError.invalid("A compiled expert tensor is missing.")};return array}
             if !reference {return stacked(arrays)}
             let size=arrays[0].nbytes*Int(p.experts)
             guard size <= Int(budget/2) else {throw ModelLibraryError.invalid("This diagnostic reference bank exceeds the bounded reference budget.")}
@@ -84,18 +271,12 @@ final class GraphExpertStore {
         let weights=try bank(".weight")
         var result:MLXArray
         if let bits=p.bits,let group=p.groupSize {
-            // Keep MLX's full-bank sorted-kernel threshold after compaction.
-            let sortedKernel=sorted && indices.size/max(1,p.experts) >= 4
-            result=try gatherQuantizedMM(x,weights,scales:bank(".scales"),biases:p.mode == "affine" ? bank(".biases") : nil,rhsIndices:selectedIndices,transpose:true,groupSize:group,bits:bits,mode:QuantizationMode(rawValue:p.mode)!,sortedIndices:sortedKernel)
-        } else {result=gatherMM(x,weights.swappedAxes(-1,-2),rhsIndices:selectedIndices)}
-        if p.bias {let biases=try bank(".bias");result=result+biases[selectedIndices].expandedDimensions(axis:-2)}
-        eval(result)
-        leases[p.bank]?.consumed.insert(p.path)
-        let paths=Set(plan.projections.filter{$0.bank == p.bank}.map(\.path))
-        if leases[p.bank]?.consumed == paths {leases[p.bank]=nil}
+            result=try gatherQuantizedMM(x,weights,scales:bank(".scales"),biases:p.mode == "affine" ? bank(".biases") : nil,rhsIndices:indices,transpose:true,groupSize:group,bits:bits,mode:QuantizationMode(rawValue:p.mode)!,sortedIndices:sorted)
+        } else {result=gatherMM(x,weights.swappedAxes(-1,-2),rhsIndices:indices)}
+        if p.bias {let biases=try bank(".bias");result=result+biases[indices].expandedDimensions(axis:-2)}
         return result
     }
-    func clearLeases() {leases.removeAll(keepingCapacity:true);for ticket in pending.values {if let data=try? ticket.wait(){readBytes += Int64(data.count)}};pending.removeAll(keepingCapacity:true)}
+    func clearLeases() {leases.removeAll(keepingCapacity:true);for ticket in pending.values {if let data=try? ticket.wait(){readBytes += Int64(data.count)}};pending.removeAll(keepingCapacity:true);endForward()}
 }
 final class PagedGraphLinear:SwitchLinear {
     unowned let store:GraphExpertStore

@@ -2,11 +2,11 @@
 # Particle's public tester installer. Uses only tools included with macOS.
 set -euo pipefail
 
-version='0.6.3'
-build='20261129130231'
-archive='Particle-0.6.3-20261129130231-arm64.zip'
-sha256='3649360a0c4d5644539032a7c6cc0802cdf73d6bc1277b3a935d0f8364a74ea8'
-base='https://github.com/MathObsession/Particle/releases/download/v0.6.3'
+version='0.6.3.1'
+build='20261130035738'
+archive='Particle-0.6.3.1-20261130035738-arm64.zip'
+sha256='9302f5e79197d29e5fa5347ed37e98b55b37aaf5366274ba69afb5e4180fb6df'
+base='https://github.com/MathObsession/Particle/releases/download/v0.6.3.1'
 identity='app.particleone.desktop'
 verify_only=false
 case "${1:-}" in

@@ -8,6 +8,7 @@ public final class ParticleV2Reader: @unchecked Sendable {
     public let manifest: ParticleV2Manifest
     public let path: URL
     public let tensorIndex: [String:ParticleV2Tensor]
+    private let expertBanks: [Int: ParticleV2Tensor]
     private let root: Int32
     public init(path: URL) throws {
         self.path = path
@@ -22,7 +23,9 @@ public final class ParticleV2Reader: @unchecked Sendable {
             let entry = try ParticleIO.openRelative(root:fd,path:name);defer{close(entry)}
             var st = stat();guard fstat(entry,&st) == 0,st.st_size == file.bytes else {throw ModelLibraryError.invalid("Model payload size mismatch: \(name).")}
         }
-        self.manifest = manifest;tensorIndex = Dictionary(uniqueKeysWithValues:manifest.tensors.map{($0.name,$0)});root = fd;success = true
+        self.manifest = manifest;tensorIndex = Dictionary(uniqueKeysWithValues:manifest.tensors.map{($0.name,$0)})
+        expertBanks = Dictionary(grouping: manifest.tensors.filter { $0.layer != nil }, by: { $0.layer! }).compactMapValues { $0.first }
+        root = fd;success = true
     }
     deinit {close(root)}
     public func verifyAll(progress: (String)->Void = {_ in}) throws {
@@ -59,20 +62,39 @@ public final class ParticleV2Reader: @unchecked Sendable {
         }
     }
     public func expert(layer: Int, expert: Int,cancelled:@Sendable ()->Bool = {false}) throws -> Data {
-        guard (0..<(manifest.model.graph?.banks[layer] ?? manifest.model.experts)).contains(expert),let tensor = manifest.tensors.first(where: {$0.layer == layer}),
-              let stride = tensor.expertStride,stride <= (manifest.model.graph == nil ? 32 : 256)*1024*1024,
-              let expected = manifest.expertHashes[tensor.file]?[expert] else {throw ModelLibraryError.invalid("Invalid expert selection.")}
+        guard expert >= 0, expert < Int.max else { throw ModelLibraryError.invalid("Invalid expert selection.") }
+        return try expertRun(layer: layer, experts: expert..<(expert + 1), cancelled: cancelled)
+    }
+
+    /// Reads adjacent expert allocations with one bounded I/O request and verifies each allocation.
+    public func expertRun(layer: Int, experts: Range<Int>, cancelled: @Sendable () -> Bool = { false }) throws -> Data {
+        let count = manifest.model.graph?.banks[layer] ?? manifest.model.experts
+        guard let tensor = expertBanks[layer], let stride = tensor.expertStride,
+              stride > 0, stride <= (manifest.model.graph == nil ? 32 : 256) * 1024 * 1024,
+              !experts.isEmpty, experts.lowerBound >= 0, experts.upperBound <= count,
+              experts.count == 1 || Int64(experts.count) * stride <= 8 * 1024 * 1024,
+              let expected = manifest.expertHashes[tensor.file], expected.count == count else {
+            throw ModelLibraryError.invalid("Invalid expert selection.")
+        }
         let fd = try ParticleIO.openRelative(root:root,path:tensor.file);defer{close(fd)}
         if cancelled() {throw CancellationError()}
-        var data=Data(count:Int(stride))
+        let size = Int(stride) * experts.count
+        var data = Data(count: size)
         try data.withUnsafeMutableBytes {buffer in
-            for offset in Swift.stride(from:0,to:Int(stride),by:8*1024*1024) {
+            for offset in Swift.stride(from: 0, to: size, by: 8*1024*1024) {
                 if cancelled() {throw CancellationError()}
-                let count=min(8*1024*1024,Int(stride)-offset)
-                try ParticleFileRange(descriptor:fd,offset:expert*Int(stride)+offset,count:count).read(into:buffer.baseAddress!.advanced(by:offset))
+                let bytes = min(8*1024*1024, size-offset)
+                try ParticleFileRange(descriptor: fd, offset: experts.lowerBound*Int(stride)+offset, count: bytes)
+                    .read(into: buffer.baseAddress!.advanced(by: offset))
             }
         }
-        guard ParticleIO.hash(data) == expected else {throw ModelLibraryError.checksum("\(tensor.file), expert \(expert)")}
+        for (index, expert) in experts.enumerated() {
+            if cancelled() { throw CancellationError() }
+            let bytes = data[(index * Int(stride))..<((index + 1) * Int(stride))]
+            guard ParticleIO.hash(bytes) == expected[expert] else {
+                throw ModelLibraryError.checksum("\(tensor.file), expert \(expert)")
+            }
+        }
         return data
     }
 }

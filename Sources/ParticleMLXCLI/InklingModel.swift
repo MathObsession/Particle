@@ -99,6 +99,7 @@ struct InklingConfiguration {
 
 private final class InklingVisitCache: KVCache {
     let maxSize: Int?
+    var useDecodeKernels: Bool
     private(set) var offset = 0
     let isTrimmable = false
     private var keys: MLXArray?
@@ -108,7 +109,10 @@ private final class InklingVisitCache: KVCache {
     private var verificationKeys: MLXArray?
     private var verificationValues: MLXArray?
     private var verificationConvolution = [MLXArray?](repeating: nil, count: 4)
-    init(window: Int?) { maxSize = window }
+    init(window: Int?, useDecodeKernels: Bool) {
+        maxSize = window
+        self.useDecodeKernels = useDecodeKernels
+    }
 
     func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
         let allKeys = self.keys.map { concatenated([$0, keys], axis: 2) } ?? keys
@@ -133,6 +137,20 @@ private final class InklingVisitCache: KVCache {
         return context
     }
 
+    func advanceConvolution(_ index: Int, _ x: MLXArray, weight: MLXArray, taps: Int) -> MLXArray? {
+        guard useDecodeKernels, verificationStart == nil, taps == 4, x.dim(0) == 1, x.dim(1) == 1 else {
+            return nil
+        }
+        let channels = x.dim(2)
+        let history = convolution[index] ?? MLXArray.zeros([1, 3, channels], dtype: .float32)
+        let outputs = InklingShortConvolution.kernel(
+            [x, history, weight, Int32(channels)],
+            grid: (channels, 1, 1), threadGroup: (128, 1, 1),
+            outputShapes: [x.shape, history.shape], outputDTypes: [.float32, .float32])
+        convolution[index] = outputs[1]
+        return outputs[0]
+    }
+
     var state: [MLXArray] {
         get { [keys, values].compactMap { $0 } + convolution.compactMap { $0 } }
         set {
@@ -154,7 +172,7 @@ private final class InklingVisitCache: KVCache {
     }
 
     func copy() -> any KVCache {
-        let copy = InklingVisitCache(window: maxSize)
+        let copy = InklingVisitCache(window: maxSize, useDecodeKernels: useDecodeKernels)
         copy.offset = offset
         // Updates assign new arrays, so a checkpoint can share the evaluated storage.
         copy.keys = keys
@@ -193,6 +211,28 @@ private final class InklingKernel: Module {
     init(channels: Int, kernel: Int) { weight = .zeros([channels, kernel, 1]) }
 }
 
+private enum InklingShortConvolution {
+    static let kernel = MLXFast.metalKernel(
+        name: "inkling_short_convolution_decode",
+        inputNames: ["current", "history", "weights", "channels"],
+        outputNames: ["mixed", "next_history"],
+        source: """
+        const uint c = thread_position_in_grid.x;
+        if (c >= uint(channels)) return;
+        const uint step = uint(channels);
+        const float h0 = history[c];
+        const float h1 = history[c + step];
+        const float h2 = history[c + 2 * step];
+        const float x = current[c];
+        const uint w = 4 * c;
+        mixed[c] = h0 * float(weights[w]) + h1 * float(weights[w + 1])
+            + h2 * float(weights[w + 2]) + x * float(weights[w + 3]);
+        next_history[c] = h1;
+        next_history[c + step] = h2;
+        next_history[c + 2 * step] = x;
+        """)
+}
+
 private final class InklingConvolution: Module {
     let conv1d: InklingKernel
     let kernel: Int
@@ -203,8 +243,9 @@ private final class InklingConvolution: Module {
     func callAsFunction(_ x: MLXArray, cache: InklingVisitCache, index: Int,
                         residual: MLXArray? = nil, output: DType? = nil) -> MLXArray {
         let xf = x.asType(.float32)
-        let context = cache.convolutionInput(index, xf, kernel: kernel)
-        let mixed = MLX.conv1d(context, conv1d.weight.asType(.float32), groups: x.dim(-1))
+        let mixed = cache.advanceConvolution(index, xf, weight: conv1d.weight, taps: kernel)
+            ?? MLX.conv1d(cache.convolutionInput(index, xf, kernel: kernel),
+                          conv1d.weight.asType(.float32), groups: x.dim(-1))
         let rounded = ((mixed + xf) / sqrt(Float(kernel + 1))).asType(x.dtype)
         return (residual.map { rounded.asType(.float32) + $0.asType(.float32) } ?? rounded)
             .asType(output ?? x.dtype)
@@ -369,6 +410,21 @@ private final class InklingMoE: Module {
         gate = InklingRouter(c)
         experts = InklingExpertBank(c)
     }
+    private func activation(_ projected: MLXArray, dtype: DType, fused: Bool) -> MLXArray {
+        if fused {
+            let shape = Array(projected.shape.dropLast()) + [c.intermediate]
+            let elements = projected.size / 2
+            return InklingExpertActivation.kernel(
+                [projected, c.gateCap, c.upCap, Int32(elements)],
+                template: [("T", dtype)], grid: (elements, 1, 1), threadGroup: (128, 1, 1),
+                outputShapes: [shape], outputDTypes: [dtype])[0]
+        }
+        let pairs = projected.reshaped(Array(projected.shape.dropLast()) + [c.intermediate, 2])
+        let gate = pairs[.ellipsis, 0].asType(.float32)
+        let up = pairs[.ellipsis, 1].asType(.float32)
+        return (tanh(gate / c.gateCap) * c.gateCap * MLX.sigmoid(gate) * tanh(up / c.upCap) * c.upCap).asType(dtype)
+    }
+
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let scores = MLX.sigmoid(matmul(x.asType(.float32), gate.weight.asType(.float32).T))
         let ranked = scores + gate.e_score_correction_bias.asType(.float32)
@@ -376,12 +432,40 @@ private final class InklingMoE: Module {
         let selected = takeAlong(scores, indices, axis: -1)
         let weights = selected / (sum(selected, axis: -1, keepDims: true) + 1e-20) * c.routeScale
         let input = x.expandedDimensions(axis: -2).expandedDimensions(axis: -2)
-        let fused = experts.gateUp(input, indices).reshaped(indices.shape + [1, c.intermediate, 2])
-        let g = fused[.ellipsis, 0].asType(.float32), u = fused[.ellipsis, 1].asType(.float32)
-        let activated = tanh(g / c.gateCap) * c.gateCap * MLX.sigmoid(g) * tanh(u / c.upCap) * c.upCap
-        let output = experts.down(activated.asType(x.dtype), indices).squeezed(axis: -2)
-        return sum(output.asType(.float32) * weights.expandedDimensions(axis: -1), axis: -2).asType(x.dtype)
+        let output: MLXArray
+        if let gate = experts.gateUp as? PagedGraphLinear, let down = experts.down as? PagedGraphLinear,
+           !gate.store.reference {
+            guard gate.store.failure == nil else { return .zeros(x.shape, dtype: x.dtype) }
+            do {
+                output = try gate.store.projectInkling(input, indices: indices, gate: gate.projection, down: down.projection) {
+                    activation($0, dtype: x.dtype, fused: x.dim(1) <= 2)
+                }
+            } catch {
+                gate.store.failure = error
+                return .zeros(x.shape, dtype: x.dtype)
+            }
+        } else {
+            let projected = experts.gateUp(input, indices)
+            output = experts.down(activation(projected, dtype: x.dtype, fused: false), indices)
+        }
+        return sum(output.squeezed(axis: -2).asType(.float32) * weights.expandedDimensions(axis: -1), axis: -2).asType(x.dtype)
     }
+}
+
+private enum InklingExpertActivation {
+    static let kernel = MLXFast.metalKernel(
+        name: "inkling_expert_activation",
+        inputNames: ["pairs", "gate_cap", "up_cap", "length"], outputNames: ["result"],
+        source: """
+        const uint i = thread_position_in_grid.x;
+        if (i >= uint(length)) return;
+        const float gate = float(pairs[2 * i]);
+        const float up = float(pairs[2 * i + 1]);
+        const float gate_value = metal::precise::tanh(gate / gate_cap) * gate_cap;
+        const float tail = 1.0f / (1.0f + metal::exp(metal::abs(gate)));
+        const float sigmoid = gate < 0 ? tail : 1.0f - tail;
+        result[i] = T(gate_value * sigmoid * metal::precise::tanh(up / up_cap) * up_cap);
+        """)
 }
 
 private final class InklingResidual: Module {
@@ -538,6 +622,7 @@ private final class InklingBody: Module {
 
 final class InklingModel: Module, LLMModel {
     let c: InklingConfiguration
+    var useDecodeKernels = false
     let vocabularySize: Int
     var loraLayers: [Module] { model.language_model.layers }
     private let model: InklingBody
@@ -550,7 +635,11 @@ final class InklingModel: Module, LLMModel {
         _head.wrappedValue = Linear(c.hidden, c.vocabulary, bias: false)
     }
     func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-        c.visits.map { InklingVisitCache(window: c.local.contains($0) ? c.window : nil) }
+        c.visits.map { InklingVisitCache(window: c.local.contains($0) ? c.window : nil, useDecodeKernels: useDecodeKernels) }
+    }
+    func setDecodeKernels(_ enabled: Bool, cache: [KVCache]) {
+        useDecodeKernels = enabled
+        for visit in cache { (visit as? InklingVisitCache)?.useDecodeKernels = enabled }
     }
     func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         weights.filter { name, _ in
