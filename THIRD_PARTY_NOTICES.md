@@ -72,6 +72,9 @@ HuggingFace Team. The pinned checkpoint is hermitdave's RCO quantization of
 Thinking Machines Lab's Inkling 2 Mini and has an Apache-2.0 model card.
 [Reference implementation](https://github.com/Blaizzy/mlx-vlm/blob/e8035ae3b9740d5e3fc6cb0de4894132d60c8682/mlx_vlm/models/inkling2/language.py) · [Model card](https://huggingface.co/hermitdave/Inkling-2-Mini-MLX-RCO-3.5bpw/tree/ed3f35e6a047ae43e16ee09657102db56938363e)
 
+The packed Inkling Metal projection follows the 3-bit affine dot product and
+reduction order in Apple's MIT-licensed MLX kernels. [Pinned MLX kernel](https://github.com/ml-explore/mlx/blob/1f8e74e3f12f31365464a6867c6579f0e9b29d85/mlx/backend/metal/kernels/quantized.h)
+
 The experimental Inkling draft uses Inco AI's Apache-2.0 DFlash2 checkpoint.
 The Swift implementation follows Inco AI's draft specification and the
 MLX-VLM DFlash2 reference. The worker quantizes its main projections in memory.

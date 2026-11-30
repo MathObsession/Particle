@@ -47,6 +47,8 @@ Inkling support in Particle covers text Chat, including Instant and Thinking. In
 
 Particle 0.6.3.1 uses one routed expert binding per Inkling layer visit for the gate/up and down projections. During decode and speculative verification, selected loop experts stay in RAM across repeat visits while cache slots are available. Expert buffers remain within the configured cache budget. Adjacent missing experts share a read of up to 8 MiB, with a SHA-256 check for each expert. Read concurrency adapts to recent expert reads per token, cache hit rate, and allocator headroom. Memory pressure reduces cache capacity and serializes new reads.
 
+Compatible 3-bit Inkling experts use a dedicated Metal matrix-vector path for single-token decode. Both projections read from the same cached packed expert buffers, and the next router synchronizes when it needs its inputs. The cache reallocates some slots among physical layers using observed repeat misses, under the same total slot budget. Prefill and batched verification read typed views of the packed weights through MLX. [M2 validation](particleone/INKLING_METAL.md)
+
 Metal kernels fuse the gated expert activation and advance the four-tap convolution history on single-token decode. Inkling's looped transformer carries separate state per layer visit. The decode kernel advances that state from the preceding three entries and the current token. Multi-token verification retains the existing rollback-capable convolution path.
 
 ### Inkling DFlash2 speculative decoding

@@ -13,7 +13,10 @@ private final class GraphReadTicket:@unchecked Sendable {
 /// The rewrite happens at the matrix operator, preserving the enclosing graph's
 /// router, activation, bias, clamp, shared branches and reductions unchanged.
 final class GraphExpertStore {
-    struct Entry {let arrays:[String:MLXArray]}
+    struct Entry {
+        let arrays: [String: MLXArray]
+        let packed: MLXArray?
+    }
     struct Lease {let selected:[Int];var consumed:Set<String>;let entries:[Int:Entry];let bytes:Int64}
     let reader:ParticleV2Reader
     let plan:ParticleGraphPlan
@@ -22,6 +25,8 @@ final class GraphExpertStore {
     private let records: [Int: [ParticleV2Tensor]]
     private let pressure: ModelMemoryPressure?
     private let loopBanks: Range<Int>?
+    private let packedExperts: Bool
+    private let packedProjections: [String: InklingPackedProjection]
     private var loopPins = [Int: Set<Int>]()
     private var recentlyReadMiB: Double?
     private var turnReads: Int64 = 0
@@ -30,8 +35,13 @@ final class GraphExpertStore {
     private var recentHitRate = 0.0
     private var forwardRows = 0
     private var parallelReads = 1
+    private var bankSlots = [Int: Int]()
+    private var lastUsed = [Int: [Int: Int]]()
+    private var repeatMisses = [Int: Int]()
+    private var decodedRows = 0
     private(set) var loopHits = 0
     private(set) var combinedReads = 0
+    private(set) var packedVisits = 0
     private var pressureLevel = ModelMemoryPressure.Level.normal
     private let readQueue=DispatchQueue(label:"app.particle.graph-demand-reads",qos:.userInitiated,attributes:.concurrent)
     private var pending=[String:GraphReadTicket]()
@@ -50,6 +60,16 @@ final class GraphExpertStore {
         self.loopBanks=loopBanks
         records=Dictionary(grouping:reader.manifest.tensors.filter{$0.layer != nil},by:{$0.layer!})
         pressure=plan.modelType == "inkling2_loop" ? ModelMemoryPressure() : nil
+        let mode = ProcessInfo.processInfo.environment["PARTICLE_INKLING_METAL_EXPERTS"]
+        let enabled = loopBanks != nil && mode != "0"
+        let layouts = enabled ? plan.projections.compactMap { projection in
+            InklingPackedProjection(projection, records: reader.tensorIndex).map { (projection.path, $0) }
+        } : []
+        packedExperts = enabled && layouts.count == plan.projections.count
+        packedProjections = Dictionary(uniqueKeysWithValues: layouts)
+        if packedExperts, slots >= 4, Set(records.values.compactMap { $0.first?.expertStride }).count == 1 {
+            bankSlots = plan.banks.mapValues { min($0, slots) }
+        }
     }
     var memoryUnderPressure: Bool { pressure.map { $0.level != .normal } ?? false }
     private var effectiveSlots: Int {
@@ -58,6 +78,9 @@ final class GraphExpertStore {
         case .warning: max(1, slots / 4)
         case .critical: 0
         }
+    }
+    private func capacity(for bank: Int) -> Int {
+        pressureLevel == .normal ? bankSlots[bank] ?? slots : effectiveSlots
     }
     private func evict(bank: Int, keeping count: Int) {
         while (entries[bank]?.count ?? 0) > count,
@@ -84,13 +107,36 @@ final class GraphExpertStore {
             recentlyReadMiB = recentlyReadMiB.map { $0 * 0.75 + bytes * 0.25 } ?? bytes
             let rate = Double(hits - turnHits) / Double(max(1, accesses - turnAccesses))
             recentHitRate = recentHitRate * 0.75 + rate * 0.25
+            decodedRows += 1
+            if decodedRows.isMultiple(of: 32) { rebalanceBanks() }
         }
         forwardRows = 0
         loopPins.removeAll(keepingCapacity: true)
     }
 
+    private func rebalanceBanks() {
+        defer { repeatMisses.removeAll(keepingCapacity: true) }
+        guard pressureLevel == .normal, !bankSlots.isEmpty else { return }
+        let scored = bankSlots.keys.sorted { lhs, rhs in
+            let a = repeatMisses[lhs, default: 0], b = repeatMisses[rhs, default: 0]
+            return a == b ? lhs < rhs : a > b
+        }
+        // Equal-sized expert slots move from low-reuse banks to banks with repeat misses.
+        // Bound the amount moved at each sample and keep at least half the configured quota.
+        for (recipient, donor) in zip(scored.prefix(scored.count / 2), scored.reversed()) {
+            guard repeatMisses[recipient, default: 0] >= repeatMisses[donor, default: 0] + 8,
+                  let available = bankSlots[donor], available > slots / 2,
+                  let reserved = bankSlots[recipient], reserved < min(plan.banks[recipient] ?? slots, slots + slots / 2) else {
+                continue
+            }
+            bankSlots[recipient] = reserved + 1
+            bankSlots[donor] = available - 1
+            evict(bank: donor, keeping: available - 1)
+        }
+    }
+
     private func cache(_ entry: Entry, bank: Int, expert: Int) {
-        let capacity = effectiveSlots
+        let capacity = capacity(for: bank)
         guard capacity > 0 else { return }
         if entries[bank, default: [:]].count >= capacity {
             let pinned = loopPins[bank] ?? []
@@ -106,13 +152,16 @@ final class GraphExpertStore {
     }
 
     private func makeEntry(bank: Int, data: Data) throws -> Entry {
+        if packedExperts {
+            return Entry(arrays: [:], packed: MLXArray(data, [data.count], dtype: .uint8))
+        }
         var arrays = [String: MLXArray]()
         for record in records[bank] ?? [] {
             let start = data.startIndex + Int(record.offset)
             let bytes = data[start..<(start + Int(record.bytes))]
             arrays[record.name] = MLXArray(bytes, Array(record.shape.dropFirst()), dtype: try ExpertStore.dtype(record.dtype))
         }
-        return Entry(arrays: arrays)
+        return Entry(arrays: arrays, packed: nil)
     }
     private func refreshPressure() throws {
         if let level=pressure?.level, level != pressureLevel {
@@ -182,6 +231,14 @@ final class GraphExpertStore {
             }
         }
         let misses = selected.filter { fetched[$0] == nil }
+        if forwardRows == 1, !bankSlots.isEmpty {
+            for expert in misses {
+                if let prior = lastUsed[bank]?[expert], decodedRows - prior <= 24 {
+                    repeatMisses[bank, default: 0] += 1
+                }
+            }
+            for expert in selected { lastUsed[bank, default: [:]][expert] = decodedRows }
+        }
         let ranges = Self.readRanges(misses, expertBytes: Int(stride))
         let width = pressureLevel == .normal ? parallelReads : 1
         for start in Swift.stride(from: 0, to: ranges.count, by: width) {
@@ -204,6 +261,17 @@ final class GraphExpertStore {
                     cache(entry, bank: bank, expert: expert)
                     if pin, entries[bank]?[expert] != nil { loopPins[bank, default: []].insert(expert) }
                 }
+            }
+        }
+        if packedExperts, input.size == gate.input, input.dtype == .bfloat16, routes.count <= 8,
+           let gateLayout = packedProjections[gate.path], let downLayout = packedProjections[down.path] {
+            let buffers = routes.compactMap { fetched[$0]?.packed }
+            if buffers.count == routes.count {
+                packedVisits += 1
+                let middle = gateLayout.apply(input, experts: buffers, shared: true, shape: indices.shape + [1, gate.output])
+                // The next layer's router materializes its input when SSD routes are needed.
+                return downLayout.apply(activation(middle), experts: buffers, shared: false,
+                                        shape: indices.shape + [1, down.output])
             }
         }
         let mapping = Dictionary(uniqueKeysWithValues: selected.enumerated().map { ($0.element, UInt32($0.offset)) })
@@ -261,7 +329,16 @@ final class GraphExpertStore {
     private func multiply(_ x: MLXArray, indices: MLXArray, projection p: ParticleGraphPlan.Projection,
                           selected: [Int], entries: [Int: Entry], budget: Int64, sorted: Bool = false) throws -> MLXArray {
         func bank(_ suffix:String) throws -> MLXArray {
-            let arrays=try selected.map{expert -> MLXArray in guard let array=entries[expert]?.arrays[p.path+suffix] else {throw ModelLibraryError.invalid("A compiled expert tensor is missing.")};return array}
+            let name = p.path + suffix
+            let arrays = try selected.map { expert -> MLXArray in
+                if let array = entries[expert]?.arrays[name] { return array }
+                guard let packed = entries[expert]?.packed, let tensor = reader.tensorIndex[name] else {
+                    throw ModelLibraryError.invalid("A compiled expert tensor is missing.")
+                }
+                let start = Int(tensor.offset)
+                return packed[start..<(start + Int(tensor.bytes))].view(dtype: try ExpertStore.dtype(tensor.dtype))
+                    .reshaped(Array(tensor.shape.dropFirst()))
+            }
             if !reference {return stacked(arrays)}
             let size=arrays[0].nbytes*Int(p.experts)
             guard size <= Int(budget/2) else {throw ModelLibraryError.invalid("This diagnostic reference bank exceeds the bounded reference budget.")}

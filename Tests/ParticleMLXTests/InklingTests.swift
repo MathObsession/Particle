@@ -9,6 +9,42 @@ import Testing
 private final class InklingTestBundleAnchor: NSObject {}
 
 @Suite("Inkling 2", .serialized) @MainActor struct InklingTests {
+    @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+    func packedMetalThreadsMatchAffineGather() throws {
+        GPU.metallib = try MLXRuntimeResources.metallib(anchors: [Bundle(for: InklingTestBundleAnchor.self).bundleURL])
+        let routes = MLXArray([Int32(2), 0, 1])
+        for input in [1152, 2304] {
+            let output = 32
+            let matrix = MLXArray((0..<(3 * output * input)).map {
+                Float(($0 * 71 + $0 / 139) % 313 - 156) / 256
+            }).reshaped(3, output, input).asType(.bfloat16)
+            let q = quantized(matrix, groupSize: 64, bits: 3)
+            let bias = try #require(q.biases)
+            var records = [String: ParticleV2Tensor]()
+            var packed = [MLXArray]()
+            for expert in [2, 0, 1] {
+                var blob = Data()
+                for (name, dtype, tensor) in [("weight", "U32", q.wq), ("scales", "BF16", q.scales), ("biases", "BF16", bias)] {
+                    let data = tensor[expert].asData().data
+                    records["q." + name] = .init(name: "q." + name, dtype: dtype, shape: tensor.shape,
+                        file: "experts", offset: Int64(blob.count), bytes: Int64(data.count), layer: 0)
+                    blob.append(data)
+                }
+                packed.append(MLXArray(blob, [blob.count], dtype: .uint8))
+            }
+            let projection = ParticleGraphPlan.Projection(path: "q", bank: 0, input: input, output: output,
+                experts: 3, bits: 3, groupSize: 64, bias: false)
+            let kernel = try #require(InklingPackedProjection(projection, records: records))
+            let vectors = MLXArray((0..<(3 * input)).map {
+                Float(($0 * 47 + $0 / 13) % 219 - 109) / 53
+            }).reshaped(3, 1, input).asType(.bfloat16)
+            let reference = gatherQuantizedMM(vectors, q.wq, scales: q.scales, biases: bias,
+                rhsIndices: routes, transpose: true, groupSize: 64, bits: 3)
+            let actual = kernel.apply(vectors, experts: packed, shared: false, shape: reference.shape)
+            #expect(abs(reference.asType(.float32) - actual.asType(.float32)).max().item(Float.self) == 0)
+        }
+    }
+
     @Test func adjacentExpertReadsStayWithinOneIOChunk() {
         let bytes = 3_489_792
         #expect(GraphExpertStore.readRanges([0, 1, 2, 5, 6, 127], expertBytes: bytes) == [0..<2, 2..<3, 5..<7, 127..<128])

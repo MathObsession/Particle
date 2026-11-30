@@ -254,6 +254,7 @@ import ParticleDesktopProtocol
                     let inklingStore = inkling != nil ? (model as? CompiledGraphModel)?.store : nil
                     let loopHitsBefore = inklingStore?.loopHits ?? 0
                     let combinedReadsBefore = inklingStore?.combinedReads ?? 0
+                    let packedVisitsBefore = inklingStore?.packedVisits ?? 0
                     let proposedBefore = draftModel?.draftProposals ?? 0, acceptedBefore = draftModel?.draftAccepted ?? 0
                     let opened=ids.lastIndex(of:opening),closed=ids.lastIndex(of:closing)
                     let thinkingInPrompt=opened.map{index in closed.map{index > $0} ?? true} ?? false
@@ -335,9 +336,11 @@ import ParticleDesktopProtocol
                     if let draftIssue { log("Particle: DFlash2 used serial decode because \(draftIssue).") }
                     if let inklingStore {
                         log("Particle: \(inklingStore.loopHits - loopHitsBefore) loop expert cache hits · \(inklingStore.combinedReads - combinedReadsBefore) coalesced expert reads.")
+                        let packedVisits = inklingStore.packedVisits - packedVisitsBefore
+                        if packedVisits > 0 { log("Particle: \(packedVisits) packed Metal expert visits.") }
                     }
                     if options.desktop {event(["event":"turn","text":emitted,"tokens":output.count,"decode_steps":steps,"decode_tokens":decodeTokens,"decode_seconds":finished-prefilled,
-                        "context_used":model.tokens.count,"context_limit":options.context,"finish":finish,"reused":reused,"prefill_seconds":prefilled-started,"source_read_bytes":model.expertReadBytes-readsBefore,"assistant_prefix_tokens":thinkingInPrompt ? 1 : 0,"active_experts":options.experts,
+                        "context_used":model.tokens.count,"context_limit":options.context,"finish":finish,"reused":reused,"prefill_seconds":prefilled-started,"source_read_bytes":model.expertReadBytes-readsBefore,"decode_expert_read_bytes":model.expertReadBytes-readsAtDecode,"assistant_prefix_tokens":thinkingInPrompt ? 1 : 0,"active_experts":options.experts,
                         "draft_proposed":(draftModel?.draftProposals ?? 0)-proposedBefore,"draft_accepted":(draftModel?.draftAccepted ?? 0)-acceptedBefore,
                         "draft_status":draftIssue ?? (draftModel == nil ? "" : "ready")])}
                     else {
